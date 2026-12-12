@@ -8,7 +8,7 @@
 # The final stage cannot run setcap (distroless has no shell), so the
 # capability is set in the build stage and the file is copied with its
 # extended attributes: CI reads security.capability back from the FINAL image.
-FROM --platform=$BUILDPLATFORM golang:1.27.4 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 ARG TARGETOS=linux
 ARG TARGETARCH
 RUN apt-get update \
