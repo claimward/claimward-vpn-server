@@ -582,8 +582,12 @@ func TestRequestGuards(t *testing.T) {
 	wantErr(t, "version", err, "unsupported version")
 	_, err = ParseRequest(build(func(r *Request) { r.Name = long }))
 	wantErr(t, "name", err, "name or os")
-	_, err = ParseRequest(build(func(r *Request) { r.OS = long }))
+	_, err = ParseRequest(build(func(r *Request) { r.OS = strings.Repeat("o", MaxOS+1) }))
 	wantErr(t, "os", err, "name or os")
+	_, err = ParseRequest(build(func(r *Request) { r.OS = strings.Repeat("o", MaxOS) }))
+	if err != nil {
+		t.Errorf("os at the limit: %v", err)
+	}
 	_, err = ParseRequest(build(func(r *Request) { r.Name = strings.Repeat("n", MaxLabel) }))
 	if err != nil {
 		t.Errorf("name at the limit: %v", err)

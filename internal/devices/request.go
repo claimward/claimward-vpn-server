@@ -14,7 +14,10 @@ import (
 )
 
 // MaxRequestFile bounds an approval request file.
-const MaxRequestFile = 16 << 10
+const MaxRequestFile = 8 << 10
+
+// MaxOS bounds the os member of a request file, in bytes.
+const MaxOS = 64
 
 // Request is the approval request of section 6.6.10.
 type Request struct {
@@ -120,7 +123,7 @@ func ParseRequest(data []byte) (*Request, error) {
 	default:
 		return nil, fmt.Errorf("request file: prot %q is not secure-enclave, tpm or software", r.Prot)
 	}
-	if len(r.Name) > MaxLabel || !cleanText(r.Name) || len(r.OS) > MaxLabel || !cleanText(r.OS) {
+	if len(r.Name) > MaxLabel || !cleanText(r.Name) || len(r.OS) > MaxOS || !cleanText(r.OS) {
 		return nil, errors.New("request file: name or os is too long or not clean text")
 	}
 	sig, err := b64.DecodeString(r.Sig)

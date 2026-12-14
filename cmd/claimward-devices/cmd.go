@@ -16,8 +16,29 @@ import (
 	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
-// clock is replaceable by the tests.
-var clock = time.Now
+// clock and the variables below are seams: the tests replace them to reach
+// failures (signing, disk, entropy, the OS user) that a real run cannot provoke.
+var (
+	clock      = time.Now
+	signList   = devices.Sign
+	verifyList = devices.Verify
+	genKey     = ed25519.GenerateKey
+	rename     = os.Rename
+
+	currentUser = user.Current
+
+	fingerprintOf = func(k devices.JWK) (devices.Fingerprint, error) { return k.Fingerprint() }
+	createTemp    = func(dir, pattern string) (tempFile, error) { return os.CreateTemp(dir, pattern) }
+)
+
+// tempFile is the part of *os.File that save uses.
+type tempFile interface {
+	io.Writer
+	Chmod(os.FileMode) error
+	Sync() error
+	Close() error
+	Name() string
+}
 
 // tool holds the persistent flags shared by the subcommands.
 type tool struct {
@@ -95,18 +116,18 @@ func (t *tool) save(held *devices.List, p devices.Payload) (*devices.List, error
 	if err != nil {
 		return nil, err
 	}
-	data, err := devices.Sign(p, priv)
+	data, err := signList(p, priv)
 	if err != nil {
 		return nil, err
 	}
-	l, err := devices.Verify(data, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)}, devices.Options{Audience: t.audience, Now: clock()})
+	l, err := verifyList(data, []ed25519.PublicKey{priv.Public().(ed25519.PublicKey)}, devices.Options{Audience: t.audience, Now: clock()})
 	if err != nil {
 		return nil, fmt.Errorf("the new list does not verify: %w", err)
 	}
 	if !devices.Newer(held, l) {
 		return nil, errors.New("the new list is not newer than the held one")
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(t.list), ".devices-*")
+	tmp, err := createTemp(filepath.Dir(t.list), ".devices-*")
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +147,7 @@ func (t *tool) save(held *devices.List, p devices.Payload) (*devices.List, error
 	if err := tmp.Close(); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmp.Name(), t.list); err != nil {
+	if err := rename(tmp.Name(), t.list); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -160,7 +181,7 @@ func (t *tool) keygenCmd() *cobra.Command {
 			if out == "" {
 				return errors.New("--out is required")
 			}
-			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			pub, priv, err := genKey(rand.Reader)
 			if err != nil {
 				return err
 			}
@@ -197,7 +218,7 @@ func readSmall(path string, max int64) ([]byte, error) {
 }
 
 func osUser() string {
-	if u, err := user.Current(); err == nil && u.Username != "" {
+	if u, err := currentUser(); err == nil && u.Username != "" {
 		return u.Username
 	}
 	return "unknown"
@@ -259,7 +280,7 @@ func (t *tool) approveCmd() *cobra.Command {
 					return fmt.Errorf("%s: %w", keyFile, err)
 				}
 			}
-			fp, err := key.Fingerprint()
+			fp, err := fingerprintOf(key)
 			if err != nil {
 				return err
 			}
@@ -435,7 +456,7 @@ func (t *tool) showCmd() *cobra.Command {
 			fmt.Fprintf(out, "%d device(s), %d revoked\n", len(l.Devices), len(l.Revoked))
 			for i := range l.Devices {
 				d := &l.Devices[i]
-				fp, err := d.Key.Fingerprint()
+				fp, err := fingerprintOf(d.Key)
 				if err != nil {
 					return err
 				}
