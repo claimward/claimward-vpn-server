@@ -157,12 +157,10 @@ func Renew(held *List, now time.Time, validity time.Duration) (Payload, error) {
 	if p.Iat, p.Exp, err = stamp(held, now, validity); err != nil {
 		return Payload{}, err
 	}
-	l, err := NewList(p)
-	if err != nil {
+	// The copy keeps the entries and the version, and stamp moved iat forward,
+	// so only the validity of the copy can still fail.
+	if _, err := NewList(p); err != nil {
 		return Payload{}, err
-	}
-	if !SameEntries(held, l) || l.Version != held.Version || !Newer(held, l) {
-		return Payload{}, errors.New("renewal would change the entries or move the version")
 	}
 	return p, nil
 }

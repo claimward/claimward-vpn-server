@@ -157,14 +157,19 @@ func WritePrivateKey(path string, k ed25519.PrivateKey) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(FormatPrivateKey(k)); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	if err := f.Close(); err != nil {
+	if err := writeClose(f, FormatPrivateKey(k)); err != nil {
 		os.Remove(path)
 		return err
 	}
 	return nil
+}
+
+// writeClose writes text and closes w, closing it even when the write fails.
+func writeClose(w io.WriteCloser, text string) error {
+	_, werr := io.WriteString(w, text)
+	cerr := w.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }

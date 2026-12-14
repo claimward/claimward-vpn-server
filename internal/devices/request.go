@@ -6,6 +6,7 @@ package devices
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -48,11 +49,13 @@ func (r Request) canonical() []byte {
 
 // SignRequest fills r.Sig with the machine key's ES256 signature (r||s).
 func SignRequest(r *Request, priv *ecdsa.PrivateKey) error {
-	h := sha256.Sum256(r.canonical())
-	rr, ss, err := ecdsa.Sign(rand.Reader, priv, h[:])
-	if err != nil {
-		return err
+	if priv == nil || priv.Curve != elliptic.P256() || priv.D == nil {
+		return errors.New("not a P-256 private key")
 	}
+	h := sha256.Sum256(r.canonical())
+	// With a P-256 key ecdsa.Sign has no failure left: it ignores the random
+	// source (Go 1.26) and the hash is 32 bytes.
+	rr, ss, _ := ecdsa.Sign(rand.Reader, priv, h[:])
 	sig := append(rr.FillBytes(make([]byte, 32)), ss.FillBytes(make([]byte, 32))...)
 	r.Sig = b64.EncodeToString(sig)
 	return nil

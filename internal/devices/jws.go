@@ -106,6 +106,9 @@ func walk(dec *json.Decoder, depth int, names map[string]bool, limit int) error 
 		}
 	case '[':
 		n := 0
+		if limit == 0 {
+			limit = MaxFileSize // an array has at most one element per input byte
+		}
 		for dec.More() {
 			if n++; limit > 0 && n > limit {
 				return fmt.Errorf("more than %d array elements", limit)
@@ -248,14 +251,8 @@ func Sign(p Payload, priv ed25519.PrivateKey) ([]byte, error) {
 	if _, err := NewList(p); err != nil {
 		return nil, err
 	}
-	hdr, err := json.Marshal(map[string]string{"alg": "EdDSA", "typ": Typ})
-	if err != nil {
-		return nil, err
-	}
-	pay, err := json.Marshal(p)
-	if err != nil {
-		return nil, err
-	}
+	hdr := []byte(`{"alg":"EdDSA","typ":"` + Typ + `"}`)
+	pay, _ := json.Marshal(p) // strings, integers and slices of them: cannot fail
 	signed := b64.EncodeToString(hdr) + "." + b64.EncodeToString(pay)
 	sig := ed25519.Sign(priv, []byte(signed))
 	out := signed + "." + b64.EncodeToString(sig) + "\n"

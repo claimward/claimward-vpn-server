@@ -89,7 +89,7 @@ func (k JWK) PublicKey() (*ecdsa.PublicKey, error) {
 
 // JWKFromPublicKey encodes a P-256 public key.
 func JWKFromPublicKey(pub *ecdsa.PublicKey) (JWK, error) {
-	if pub == nil || pub.Curve != elliptic.P256() {
+	if pub == nil || pub.Curve != elliptic.P256() || pub.X == nil || pub.Y == nil {
 		return JWK{}, errors.New("not a P-256 key")
 	}
 	x := pub.X.FillBytes(make([]byte, 32))
