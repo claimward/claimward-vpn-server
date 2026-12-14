@@ -672,3 +672,34 @@ func TestRenewRefusesAnInvalidHeldList(t *testing.T) {
 	_, err := Renew(&List{Payload: p}, t0, DefaultValidity)
 	wantErr(t, "version", err, "version must be")
 }
+
+// The limits are pinned by their literal values (design 6.6.11, 6.6.12), not by
+// the constants, so that changing a constant cannot change its own test.
+func TestLimitsAreTheDocumentedOnes(t *testing.T) {
+	if MaxValidityDay != 31 || MaxVersion != 9007199254740991 {
+		t.Fatalf("MaxValidityDay=%d MaxVersion=%d", MaxValidityDay, uint64(MaxVersion))
+	}
+	for _, c := range []struct {
+		name string
+		mod  func(*Payload)
+		want string
+	}{
+		{"31 days", func(p *Payload) { p.Exp = p.Iat + 2678400 }, ""},
+		{"31 days + 1s", func(p *Payload) { p.Exp = p.Iat + 2678401 }, "validity exceeds 31 days"},
+		{"400 days", func(p *Payload) { p.Exp = p.Iat + 400*24*3600 }, "validity exceeds"},
+		{"version 2^53-1", func(p *Payload) { p.Version = 9007199254740991 }, ""},
+		{"version 2^53", func(p *Payload) { p.Version = 9007199254740992 }, "version must be"},
+		{"version 2^64-1", func(p *Payload) { p.Version = 18446744073709551615 }, "version must be"},
+	} {
+		p := goodPayload(t)
+		c.mod(&p)
+		_, err := NewList(p)
+		if c.want == "" {
+			if err != nil {
+				t.Errorf("%s: refused: %v", c.name, err)
+			}
+			continue
+		}
+		wantErr(t, c.name, err, c.want)
+	}
+}
