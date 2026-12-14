@@ -516,11 +516,14 @@ or below, that reads otherwise (including sections 7 and 10b).
 11. **List bounds.** A list is refused when `exp - iat` exceeds 31 days (30
     days of validity plus a day of slack), when `exp` is not after `iat`, when
     `iat` is more than 60 s in the future, or when `exp` has passed. Its
-    `version` must be an integer in `[0, 2^53-1]` and at most
-    `max(held version, DEVICE_LIST_MIN_VERSION) + 1000`; a larger jump is
-    refused and logged, as a signing mistake or a stolen key. (The floor
-    should therefore stay near the current version; `sign` prints it.)
-    These bounds apply to the held list as well as to a reloaded one.
+    `version` must be an integer in `[0, 2^53-1]`. There is deliberately no
+    bound on the size of a version jump: any such bound would eventually
+    refuse a legitimate list after enough approvals following a restart or a
+    key change (the floor stays at 0 unless a narrowing raises it). A stolen
+    key is covered instead by the `exp - iat` cap above, which limits how long
+    a planted list lives, and by the key revocation of 6.6.12, which drops it
+    and forgets its `version`. These bounds apply to the held list as well as
+    to a reloaded one.
 12. **The keys file is re-read at every refresh**, with the same ownership
     check. When the key set changes, the held list is re-verified against it:
     a list no longer verified by any key is dropped at once (fail closed,
@@ -568,8 +571,7 @@ Covered in 4.3. Replaying the **list** is covered in 6.4.
   that key signed and forgets its `version`, then sign and deploy a new list
   with another key. Between the two the servers fail closed for new
   enrollments (the accepted price), and the bounds of 6.6.11 limit what the
-  stolen key could have planted (validity at most 31 days, `version` at most
-  1000 above the held one). Review the list history afterwards. A restart
+  stolen key could have planted (validity at most 31 days). Review the list history afterwards. A restart
   and a floor raise remain available but are not needed.
 - **WireGuard key**: unchanged, free to rotate; each enrollment binds the
   current one.
@@ -815,7 +817,8 @@ already satisfy, now stated exactly (a conforming client needs no change):
 - Request file: `name` at most 128 bytes, `os` at most 64, file at most
   8 KiB (6.6.10). It still carries no subject; `approve` takes `--subject`.
 
-Server-side only: list bounds (31 days, `version` jump, 6.6.11), keys file
+Server-side only: list bounds (31 days, `version` in `[0, 2^53-1]`, no jump
+bound, 6.6.11), keys file
 re-read (6.6.12), 6.6.6 floor rule restated in 10b.5.
 
 ## 11. What was verified and what was not
