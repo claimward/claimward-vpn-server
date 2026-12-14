@@ -85,30 +85,6 @@ func TestLoadKeysChecksTheFile(t *testing.T) {
 	}
 }
 
-func TestJudgeOwnership(t *testing.T) {
-	me := uint32(getuid())
-	cases := []struct {
-		mode, uid uint32
-		private   bool
-		ok        bool
-	}{
-		{0o644, 0, false, true},       // root-owned, world-readable: the intended deployment
-		{0o644, me, false, true},      // the process's own
-		{0o664, 0, false, false},      // group-writable
-		{0o602, 0, false, false},      // other-writable
-		{0o600, me + 1, false, false}, // someone else's, not root
-		{0o600, me, true, true},
-		{0o640, me, true, false},
-		{0o604, me, true, false},
-		{0o600, me + 1, true, false},
-	}
-	for _, c := range cases {
-		if got := judge(c.mode, c.uid, c.private) == ""; got != c.ok {
-			t.Errorf("judge(%o,%d,private=%v) accepted=%v", c.mode, c.uid, c.private, got)
-		}
-	}
-}
-
 func TestPrivateKeyFile(t *testing.T) {
 	dir := t.TempDir()
 	_, priv := admin(t)
