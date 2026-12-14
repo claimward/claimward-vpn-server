@@ -200,13 +200,37 @@ Claims:
 | Claim | Meaning | Server check |
 |---|---|---|
 | `htm` | HTTP method | equals the request's |
-| `htu` | target URI without query | equals `DEVICE_APPROVAL_ORIGIN` + path. The server has no notion of its own public URL today; this new setting is mandatory when approval is on. Each of the two servers has its own origin, so a proof for one is void at the other. |
+| `htu` | target URI without query | equals `DEVICE_APPROVAL_ORIGIN` + path after normalisation (below). The server has no notion of its own public URL today; this new setting is mandatory when approval is on. Each of the two servers has its own origin, so a proof for one is void at the other. |
 | `iat` | creation time | within ±60 s of server time |
 | `nonce` | server nonce | valid, unexpired (4.3) |
 | `wg` | WireGuard public key | equals `public_key` in the body |
 | `ath` | base64url SHA-256 of the bearer token | equals the hash of the presented token; binds the proof to the identity session, as DPoP's `ath` does [RFC9449 §4.2] |
 | `prot` | `secure-enclave`, `tpm` or `software` | equals the list entry's `protection` |
 | `att` | reserved for a future attestation statement | must be absent in this version |
+
+**Encodings (normative).**
+
+- `htu` is compared as RFC 3986 §6.2.2/§6.2.3 normalised strings: scheme and
+  host lower-cased, the default port (`:443`) dropped, no userinfo, no query,
+  no fragment, no dot-segments, no trailing-slash folding (the path is
+  `/api/v1/enroll`, byte for byte). The server normalises both its
+  `DEVICE_APPROVAL_ORIGIN` (refused at start if it carries a path, query or
+  userinfo, or is not `https`) and the claim, then compares the two strings
+  for equality; the client may therefore send its configured URL as is. A
+  reverse proxy that rewrites the path or the host is unsupported.
+- `jwk.x` and `jwk.y` are base64url without padding and decode to exactly 32
+  bytes [RFC7518 §6.2.1.2]; anything else (padding, standard alphabet,
+  another length, leading zero bytes dropped) is refused, so a point has one
+  encoding. Keys are compared by fingerprint (4.4), never as strings.
+  Tombstone `fingerprint` is 64 lower-case hex characters; `ath` is base64url
+  without padding.
+- `typ` is compared as exact, case-sensitive bytes against the full value
+  given in this document, with no `application/` prefix and no
+  abbreviation (a stricter reading than [RFC7515 §4.1.9], deliberately: one
+  accepted spelling).
+- Header members accepted: the proof, `typ`, `alg`, `jwk`; the list, `typ`
+  and `alg` only. `kid` and every other member are refused on both. The list
+  verifier tries each key of the keys file (6.3).
 
 Verification is strict and bounded: exactly one such header (as
 [RFC9449 §4.3] requires of DPoP), at most 2048 bytes, three JWS segments,
@@ -279,7 +303,8 @@ memory.
 5. **Approval.** On the administrator's workstation, `claimward-devices approve`
    takes the pending entry (fetched from the admin API) or the request file,
    shows the fingerprint again, appends the entry, increments `version`,
-   signs. The administrator deploys the file to both servers.
+   signs. The subject comes from the pending entry (authenticated, 5.3); on
+   the file path it must be given with `--subject` (7.7). The administrator deploys the file to both servers.
 6. **Effect.** Each server picks up the new list within
    `DEVICE_LIST_REFRESH` (default 60 s). The helper retries a
    `device_not_approved` enrollment with back-off (1 min to 10 min) while
@@ -376,7 +401,13 @@ File: a compact JWS, `typ` `claimward-devices+jwt`, `alg` `EdDSA`
 - Verification keys: `DEVICE_LIST_KEYS_FILE`, one or more Ed25519 public
   keys. It is not secret but it is the root of trust: owned by root, not
   writable by the server's user, checked with the same ownership and mode
-  rules as the credentials directory.
+  rules as the credentials directory. It is re-read at every
+  `DEVICE_LIST_REFRESH` (6.6.12).
+- List header: `typ` and `alg` only (4.2, encodings); no `kid`. The verifier
+  tries each key of the keys file.
+- `version` is an integer in `[0, 2^53-1]` (so a Go `uint64` and any
+  JS/JCS tool agree); `iat` and `exp` are integers too. Further bounds in
+  6.6.11.
 
 Parser bounds, all refusals: file over 1 MiB; more than 10 000 devices or
 10 000 tombstones; unknown fields; duplicate key; a key present in both
@@ -395,13 +426,13 @@ parser gets a fuzz target and a bomb test under a memory limit, as
 - Without the floor, A8 needs both write access to the file on the server
   and a restart, and gains at most the remaining validity of an older list.
 - `exp` bounds that and bounds a server that stopped receiving updates.
-  Recommended validity: **30 days**, re-signed by a scheduled
-  `claimward-devices sign` on the administrator's side. An expired or
+  Recommended validity: **30 days**, re-signed by hand by
+  `claimward-devices sign` on the administrator's side (6.6.9). An expired or
   missing list is **fail closed**: `503 device_list_unavailable` for new
   enrollments. The admin overview and the log warn from 7 days before
-  expiry. Existing tunnels are not cut by expiry alone; they end with their
-  leases (heartbeats are refused), the behaviour `internal/peers` already
-  has for the registered-key list.
+  expiry. Tunnels are cut by expiry at their next heartbeat (`404
+  not_enrolled`, 6.6.3), which overrides the lease-only behaviour of
+  `internal/peers`.
 
 The validity period is the price of offline signing: a long one weakens
 rollback protection, a short one turns a forgotten signature into an outage
@@ -410,7 +441,8 @@ of both servers at once. It is an open question (section 10).
 ### 6.5 Reading the file on OpenBSD
 
 The child adds the list and the keys file to its `unveil` set, read-only,
-and re-reads the list every `DEVICE_LIST_REFRESH`. No new pledge promise.
+and re-reads the list and the keys file every `DEVICE_LIST_REFRESH`. No new
+pledge promise.
 Nothing in the server re-reads a file after start today (`TENANTS_FILE` is
 loaded once, `main.go:174`), so this is new behaviour to test **on
 OpenBSD**: whether a file replaced by `rename(2)` is still readable through
@@ -419,7 +451,8 @@ unveils a dedicated directory instead and the deployment renames within it.
 
 ### 6.6 Reload, ordering and heartbeat rules (added after review)
 
-These rules are normative and override anything above that reads otherwise.
+These rules are normative and override anything else in this document, above
+or below, that reads otherwise (including sections 7 and 10b).
 
 1. **Failed reload keeps the last good list.** A reload that finds the file
    unreadable, truncated, badly signed, for another `aud`, below the floor or
@@ -476,7 +509,27 @@ These rules are normative and override anything above that reads otherwise.
     padding) of the 64-byte `r||s` ECDSA P-256/SHA-256 signature, by the
     machine key, over the RFC 8785 (JCS) canonical form of the object
     **without** the `sig` member. `revoke` accepts the short
-    form (with or without dashes) or the 64-hex fingerprint.
+    form (with or without dashes) or the 64-hex fingerprint. The file parser
+    in `approve` caps the file at 8 KiB, `name` at 128 bytes and `os` at 64
+    bytes (the stored copies are capped in section 5), and refuses unknown
+    members. The file carries no subject: see 7.7.
+11. **List bounds.** A list is refused when `exp - iat` exceeds 31 days (30
+    days of validity plus a day of slack), when `exp` is not after `iat`, when
+    `iat` is more than 60 s in the future, or when `exp` has passed. Its
+    `version` must be an integer in `[0, 2^53-1]` and at most
+    `max(held version, DEVICE_LIST_MIN_VERSION) + 1000`; a larger jump is
+    refused and logged, as a signing mistake or a stolen key. (The floor
+    should therefore stay near the current version; `sign` prints it.)
+    These bounds apply to the held list as well as to a reloaded one.
+12. **The keys file is re-read at every refresh**, with the same ownership
+    check. When the key set changes, the held list is re-verified against it:
+    a list no longer verified by any key is dropped at once (fail closed,
+    `503 device_list_unavailable`, sweep as for an expired list) and the held
+    `(version, iat)` is reset to nothing, so only the floor remains. This is
+    how a signing key is revoked without a restart: remove it from the keys
+    file, and the list it signed (including one with an absurd `version`) is
+    gone; the administrator then signs a new list with a good key. An
+    unreadable keys file keeps the previous key set and is logged.
 
 ## 7. Point 4 — life cycle
 
@@ -485,8 +538,8 @@ These rules are normative and override anything above that reads otherwise.
 `latency = time to sign and copy + DEVICE_LIST_REFRESH (≤ 60 s)`.
 
 `store.Peer` gains `Machine` (the fingerprint). When a new list is accepted
-the server runs the same sweep it runs for the registered-key list
-(`Reconcile`, `api.go:117-143`): every peer whose machine is no longer
+the server runs its own sweep (6.6.4; not `Reconcile`, `api.go:117-143`, which judges only
+the registered-key provider's peers): every peer whose machine is no longer
 approved, or no longer approved for its subject, is removed from `wg0` and
 from the firewall **immediately**, not at lease end. Its next heartbeat gets
 `404 not_enrolled`, the helper re-enrolls, gets `403 device_revoked` and
@@ -507,10 +560,17 @@ Covered in 4.3. Replaying the **list** is covered in 6.4.
 - **Machine key**: a new key is a new fingerprint and needs a new approval;
   there is no continuity mechanism, on purpose. `helper machine rotate`
   requires local administrator consent, like server approval.
-- **Administrator signing key**: the keys file holds several keys. Add the
-  new one on both servers, sign with it, remove the old one. A compromised
-  signing key is handled the same way, immediately, plus a review of the
-  list history.
+- **Administrator signing key**: the keys file holds several keys and is
+  re-read at each refresh (6.6.12). Routine rotation: add the new key on both
+  servers, sign with it, deploy, then remove the old one (removing it first
+  would drop the held list). A **compromised** key: remove it from the keys
+  file of both servers first; within one refresh each server drops the list
+  that key signed and forgets its `version`, then sign and deploy a new list
+  with another key. Between the two the servers fail closed for new
+  enrollments (the accepted price), and the bounds of 6.6.11 limit what the
+  stolen key could have planted (validity at most 31 days, `version` at most
+  1000 above the held one). Review the list history afterwards. A restart
+  and a floor raise remain available but are not needed.
 - **WireGuard key**: unchanged, free to rotate; each enrollment binds the
   current one.
 
@@ -550,9 +610,15 @@ thief (A1, A2) but not malware on an approved machine.
 ### 7.7 An approved machine used by another identity
 
 Recommendation: **bind by default, shared by exception.**
-`claimward-devices add` writes the requesting subject into `subjects`;
+`claimward-devices approve` writes the requesting subject into `subjects`;
 `--any-user` leaves it empty for shared machines (teaching rooms,
-instrument PCs). A bound machine presented by another identity gets
+instrument PCs). Where the subject comes from is unambiguous: from a
+**pending entry** fetched from the admin API it is the authenticated
+`issuer#sub` the server recorded (5.3); from a **request file** (6.6.10),
+which carries no subject, `approve` refuses unless `--subject issuer#sub` or
+`--any-user` is given explicitly, and never defaults to an empty list. The
+file format does not change. `approve` shows the subject next to the
+fingerprint before signing. A bound machine presented by another identity gets
 `403 device_not_for_identity`. Reason: an unbound list turns every approved
 machine into a place from which any stolen credential works, which is A1
 with one extra step. The existing rules still apply on top: a WireGuard key
@@ -720,9 +786,11 @@ fixed for the implementation.
    comes later and needs no format change (the keys file already takes
    several keys).
 5. **Distribution**: the deploy chain copies the same signed list to each of
-   the two independent servers. A revocation raises
-   `DEVICE_LIST_MIN_VERSION` (start-time version floor) as a deployment
-   step; the signing tool prints the value.
+   the two independent servers. Any deployment that removes or narrows access
+   (revocation, narrowed `subjects`, shorter entry `exp`, changed
+   `protection`: 6.6.6, which governs) raises `DEVICE_LIST_MIN_VERSION`
+   (start-time version floor) as a deployment step; the signing tool prints
+   the value and the change that requires it.
 6. **Helper-held WireGuard key** (7.6): not part of the server work; client C7.
 7. **One machine key per machine** (not per server group).
 8. **No proof on heartbeat.**
@@ -731,10 +799,24 @@ fixed for the implementation.
 10. **Proof at enrollment only.**
 
 Naming: the tool is `claimward-devices` with subcommands `keygen`, `sign`
-(the `resign` of section 9: re-sign the current list with a new `iat`/`exp`
-and the same `version` unless entries changed), `approve` (the `add` of
-sections 5 and 7.7), `revoke` and `show`. Wherever this document says `add`
-or `resign`, read `approve` or `sign`.
+(re-sign the current list with a new `iat`/`exp` and the same `version`
+unless entries changed), `approve`, `revoke` and `show`.
+
+### Changes after review 3
+
+Wire and file formats seen by the macOS client are **unchanged**: no new
+proof claim, header member or request-file field. Rules the client must
+already satisfy, now stated exactly (a conforming client needs no change):
+
+- `htu`: the server normalises both sides (4.2); no client change.
+- JWK `x`/`y`: base64url, no padding, exactly 32 bytes (4.2); `ath`:
+  base64url without padding.
+- `typ`: exact, full value; proof header members `typ`, `alg`, `jwk` only.
+- Request file: `name` at most 128 bytes, `os` at most 64, file at most
+  8 KiB (6.6.10). It still carries no subject; `approve` takes `--subject`.
+
+Server-side only: list bounds (31 days, `version` jump, 6.6.11), keys file
+re-read (6.6.12), 6.6.6 floor rule restated in 10b.5.
 
 ## 11. What was verified and what was not
 
@@ -750,6 +832,13 @@ the P-256 restriction (C3 spike); `rename(2)` under a file-level `unveil`
 - [RFC9449] D. Fett et al., *OAuth 2.0 Demonstrating Proof of Possession
   (DPoP)*, RFC 9449, §4.2, §4.3, §8, §9, §11.1, §11.2.
   <https://www.rfc-editor.org/rfc/rfc9449>
+- [RFC7515] M. Jones et al., *JSON Web Signature (JWS)*, RFC 7515, §4.1.9.
+  <https://www.rfc-editor.org/rfc/rfc7515>
+- [RFC7518] M. Jones, *JSON Web Algorithms (JWA)*, RFC 7518, §6.2.1.2.
+  <https://www.rfc-editor.org/rfc/rfc7518>
+- [RFC8785] A. Rundgren et al., *JSON Canonicalization Scheme (JCS)*,
+  RFC 8785 (request-file signature, 6.6.10).
+  <https://www.rfc-editor.org/rfc/rfc8785>
 - [APPLE-SE] Apple, *Apple Platform Security — Secure Enclave*.
   <https://support.apple.com/guide/security/secure-enclave-sec59b0b31ff/web>
 - [TPM-P1] Trusted Computing Group, *Trusted Platform Module Library,
