@@ -599,7 +599,7 @@ func TestRequestGuards(t *testing.T) {
 	_, err = ParseRequest([]byte(badSig))
 	wantErr(t, "sig chars", err, "sig is not")
 	_, err = ParseRequest([]byte("{"))
-	wantErr(t, "syntax", err, "request file:")
+	wantErr(t, "syntax", err, "request file: unexpected end")
 	_, err = ParseRequest([]byte(good + strings.Repeat(" ", MaxRequestFile)))
 	wantErr(t, "size", err, "over")
 	_, err = ParseRequest([]byte(good + strings.Repeat(" ", MaxRequestFile-len(good))))
@@ -613,6 +613,39 @@ func TestRequestGuards(t *testing.T) {
 		if err := SignRequest(&Request{}, k); err == nil {
 			t.Errorf("%s private key signed", name)
 		}
+	}
+}
+
+// TestCanonicalIsJCS pins the signed form to RFC 8785: sorted names, no
+// whitespace, only quote, backslash and controls escaped (lower-case hex),
+// no HTML escaping, U+2028 literal.
+func TestCanonicalIsJCS(t *testing.T) {
+	r := Request{V: 1, Key: JWK{Kty: "EC", Crv: "P-256", X: "xx", Y: "yy"},
+		Prot: "tpm", Name: "a\"b\\c<>& \n\x1f\x7f", OS: "o"}
+	want := "{\"key\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"xx\",\"y\":\"yy\"}," +
+		"\"name\":\"a\\\"b\\\\c<>& \\n\\u001f\x7f\",\"os\":\"o\",\"prot\":\"tpm\",\"v\":1}"
+	if got := string(r.canonical()); got != want {
+		t.Fatalf("canonical:\n got %s\nwant %s", got, want)
+	}
+	r.Name = "\b\f\r\t"
+	if got := string(r.canonical()); !strings.Contains(got, `"name":"\b\f\r\t"`) {
+		t.Fatalf("short escapes: %s", got)
+	}
+}
+
+func TestRenewRefusesABadValidity(t *testing.T) {
+	l, err := NewList(goodPayload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Renew(l, t0, 0)
+	wantErr(t, "validity", err, "validity must be")
+}
+
+func TestStrictJSONArrayElementError(t *testing.T) {
+	err := strictJSON([]byte(`{"devices":[}`), payloadNames)
+	if err == nil || strings.Contains(err.Error(), "more than") {
+		t.Fatalf("malformed array element: %v", err)
 	}
 }
 

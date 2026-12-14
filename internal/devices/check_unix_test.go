@@ -50,7 +50,9 @@ func TestCheckFileRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed.Close()
-	if err := checkFile(closed, false); err == nil {
-		t.Fatal("closed descriptor accepted")
+	// The refusal must come from Fstat itself (bad descriptor), not from the
+	// zeroed stat it would leave behind.
+	if err := checkFile(closed, false); err == nil || strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("closed descriptor: %v, want the Fstat error", err)
 	}
 }

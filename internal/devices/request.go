@@ -9,7 +9,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -32,19 +31,56 @@ var requestNames = map[string]bool{
 	"kty": true, "crv": true, "x": true, "y": true,
 }
 
-// canonical is the signed form: the members other than sig as a JSON object
-// with member names sorted, no whitespace, strings escaped as encoding/json
-// does without HTML escaping (the design says "canonical form" and does not
-// define it; this is the definition, and the client must produce the same).
+// canonical is the signed form of section 6.6.10: the RFC 8785 (JCS) form of
+// the object without sig (sorted names, no whitespace, integers as decimals).
 func (r Request) canonical() []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]any{
-		"v": r.V, "prot": r.Prot, "name": r.Name, "os": r.OS,
-		"key": map[string]string{"kty": r.Key.Kty, "crv": r.Key.Crv, "x": r.Key.X, "y": r.Key.Y},
-	})
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	var b bytes.Buffer
+	// Members in UTF-16 code unit order of their names (all ASCII here).
+	b.WriteString(`{"key":{"crv":`)
+	jcsString(&b, r.Key.Crv)
+	b.WriteString(`,"kty":`)
+	jcsString(&b, r.Key.Kty)
+	b.WriteString(`,"x":`)
+	jcsString(&b, r.Key.X)
+	b.WriteString(`,"y":`)
+	jcsString(&b, r.Key.Y)
+	b.WriteString(`},"name":`)
+	jcsString(&b, r.Name)
+	b.WriteString(`,"os":`)
+	jcsString(&b, r.OS)
+	b.WriteString(`,"prot":`)
+	jcsString(&b, r.Prot)
+	fmt.Fprintf(&b, `,"v":%d}`, r.V)
+	return b.Bytes()
+}
+
+// jcsString writes s as an RFC 8785 string: only the quote, the backslash and
+// the control characters are escaped (\b \f \n \r \t short, others \u00xx in
+// lower case); everything else, U+2028 and U+2029 included, is literal UTF-8.
+func jcsString(b *bytes.Buffer, s string) {
+	b.WriteByte('"')
+	for _, c := range []byte(s) {
+		switch {
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c == '\b':
+			b.WriteString(`\b`)
+		case c == '\f':
+			b.WriteString(`\f`)
+		case c == '\n':
+			b.WriteString(`\n`)
+		case c == '\r':
+			b.WriteString(`\r`)
+		case c == '\t':
+			b.WriteString(`\t`)
+		case c < 0x20:
+			fmt.Fprintf(b, `\u%04x`, c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
 }
 
 // signECDSA is a seam: with a P-256 key ecdsa.Sign has no failure a test can
