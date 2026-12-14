@@ -231,6 +231,10 @@ func Verify(data []byte, keys []ed25519.PublicKey, opts Options) (*List, error) 
 	return l, nil
 }
 
+// marshalJSON is a seam: marshalling strings and integers cannot fail, but the
+// error must be passed on.
+var marshalJSON = json.Marshal
+
 // Sign produces the compact JWS of p, validated as NewList does, followed by a
 // newline.
 func Sign(p Payload, priv ed25519.PrivateKey) ([]byte, error) {
@@ -251,8 +255,14 @@ func Sign(p Payload, priv ed25519.PrivateKey) ([]byte, error) {
 	if _, err := NewList(p); err != nil {
 		return nil, err
 	}
-	hdr := []byte(`{"alg":"EdDSA","typ":"` + Typ + `"}`)
-	pay, _ := json.Marshal(p) // strings, integers and slices of them: cannot fail
+	hdr, err := marshalJSON(map[string]string{"alg": "EdDSA", "typ": Typ})
+	if err != nil {
+		return nil, err
+	}
+	pay, err := marshalJSON(p)
+	if err != nil {
+		return nil, err
+	}
 	signed := b64.EncodeToString(hdr) + "." + b64.EncodeToString(pay)
 	sig := ed25519.Sign(priv, []byte(signed))
 	out := signed + "." + b64.EncodeToString(sig) + "\n"

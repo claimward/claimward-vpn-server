@@ -89,8 +89,11 @@ func (k JWK) PublicKey() (*ecdsa.PublicKey, error) {
 
 // JWKFromPublicKey encodes a P-256 public key.
 func JWKFromPublicKey(pub *ecdsa.PublicKey) (JWK, error) {
-	if pub == nil || pub.Curve != elliptic.P256() || pub.X == nil || pub.Y == nil {
+	if pub == nil || pub.Curve != elliptic.P256() {
 		return JWK{}, errors.New("not a P-256 key")
+	}
+	if pub.X == nil || pub.Y == nil {
+		return JWK{}, errors.New("key has no coordinates")
 	}
 	x := pub.X.FillBytes(make([]byte, 32))
 	y := pub.Y.FillBytes(make([]byte, 32))

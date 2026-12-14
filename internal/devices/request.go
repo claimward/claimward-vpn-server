@@ -47,15 +47,20 @@ func (r Request) canonical() []byte {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
+// signECDSA is a seam: with a P-256 key ecdsa.Sign has no failure a test can
+// provoke (it ignores the random source), yet the error must be passed on.
+var signECDSA = ecdsa.Sign
+
 // SignRequest fills r.Sig with the machine key's ES256 signature (r||s).
 func SignRequest(r *Request, priv *ecdsa.PrivateKey) error {
 	if priv == nil || priv.Curve != elliptic.P256() || priv.D == nil {
 		return errors.New("not a P-256 private key")
 	}
 	h := sha256.Sum256(r.canonical())
-	// With a P-256 key ecdsa.Sign has no failure left: it ignores the random
-	// source (Go 1.26) and the hash is 32 bytes.
-	rr, ss, _ := ecdsa.Sign(rand.Reader, priv, h[:])
+	rr, ss, err := signECDSA(rand.Reader, priv, h[:])
+	if err != nil {
+		return err
+	}
 	sig := append(rr.FillBytes(make([]byte, 32)), ss.FillBytes(make([]byte, 32))...)
 	r.Sig = b64.EncodeToString(sig)
 	return nil

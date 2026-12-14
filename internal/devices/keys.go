@@ -153,23 +153,28 @@ func LoadPrivateKey(path string) (ed25519.PrivateKey, error) {
 
 // WritePrivateKey creates path with mode 0600, refusing to overwrite.
 func WritePrivateKey(path string, k ed25519.PrivateKey) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := createExcl(path)
 	if err != nil {
 		return err
 	}
-	if err := writeClose(f, FormatPrivateKey(k)); err != nil {
+	if _, err := io.WriteString(f, FormatPrivateKey(k)); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
 		os.Remove(path)
 		return err
 	}
 	return nil
 }
 
-// writeClose writes text and closes w, closing it even when the write fails.
-func writeClose(w io.WriteCloser, text string) error {
-	_, werr := io.WriteString(w, text)
-	cerr := w.Close()
-	if werr != nil {
-		return werr
+// createExcl is a seam: a write or a close that fails on a file just created
+// cannot be provoked on a real one.
+var createExcl = func(path string) (io.WriteCloser, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
 	}
-	return cerr
+	return f, nil
 }

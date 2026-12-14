@@ -5,8 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -471,23 +474,92 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 }
 func (w *failingWriter) Close() error { w.closed = true; return w.cerr }
 
-func TestWriteClose(t *testing.T) {
+func TestWritePrivateKeyFailures(t *testing.T) {
+	_, priv := admin(t)
+	defer func(f func(string) (io.WriteCloser, error)) { createExcl = f }(createExcl)
 	werr, cerr := errors.New("write"), errors.New("close")
-	w := &failingWriter{}
-	if err := writeClose(w, "x"); err != nil || !w.closed {
-		t.Errorf("success: %v closed=%v", err, w.closed)
+	removed := func(path string) bool { _, err := os.Stat(path); return errors.Is(err, fs.ErrNotExist) }
+	for name, c := range map[string]struct {
+		w    *failingWriter
+		want error
+	}{
+		"write": {&failingWriter{werr: werr}, werr},
+		"close": {&failingWriter{cerr: cerr}, cerr},
+		"ok":    {&failingWriter{}, nil},
+	} {
+		path := filepath.Join(t.TempDir(), "k")
+		createExcl = func(p string) (io.WriteCloser, error) {
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return c.w, nil
+		}
+		err := WritePrivateKey(path, priv)
+		if err != c.want {
+			t.Errorf("%s: %v, want %v", name, err, c.want)
+		}
+		if !c.w.closed {
+			t.Errorf("%s: the file was not closed", name)
+		}
+		if (c.want != nil) != removed(path) {
+			t.Errorf("%s: partial file left behind or good file removed", name)
+		}
 	}
-	w = &failingWriter{werr: werr}
-	if err := writeClose(w, "x"); err != werr || !w.closed {
-		t.Errorf("write error: %v closed=%v", err, w.closed)
+}
+
+func TestSeamedFailuresArePassedOn(t *testing.T) {
+	boom := errors.New("boom")
+	priv, j := machine(t)
+	_, apriv := admin(t)
+
+	defer func(f func(io.Reader, *ecdsa.PrivateKey, []byte) (*big.Int, *big.Int, error)) { signECDSA = f }(signECDSA)
+	signECDSA = func(io.Reader, *ecdsa.PrivateKey, []byte) (*big.Int, *big.Int, error) { return nil, nil, boom }
+	if err := SignRequest(&Request{V: 1, Key: j}, priv); err != boom {
+		t.Errorf("SignRequest: %v", err)
 	}
-	w = &failingWriter{cerr: cerr}
-	if err := writeClose(w, "x"); err != cerr {
-		t.Errorf("close error: %v", err)
+
+	defer func(f func(any) ([]byte, error)) { marshalJSON = f }(marshalJSON)
+	for call := 1; call <= 2; call++ {
+		n := 0
+		marshalJSON = func(v any) ([]byte, error) {
+			if n++; n == call {
+				return nil, boom
+			}
+			return json.Marshal(v)
+		}
+		if _, err := Sign(goodPayload(t), apriv); err != boom {
+			t.Errorf("Sign, marshal #%d: %v", call, err)
+		}
 	}
-	w = &failingWriter{werr: werr, cerr: cerr}
-	if err := writeClose(w, "x"); err != werr {
-		t.Errorf("both: %v", err)
+}
+
+func TestRenewedGuards(t *testing.T) {
+	p := goodPayload(t)
+	held, err := NewList(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := func(mod func(*Payload)) *List {
+		q := clone(held)
+		q.Iat++
+		q.Exp++
+		mod(&q)
+		l, err := NewList(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	if _, err := renewed(held, next(func(*Payload) {}), p); err != nil {
+		t.Errorf("a plain renewal: %v", err)
+	}
+	for name, l := range map[string]*List{
+		"entries": next(func(q *Payload) { q.Devices[0].Label = "z" }),
+		"version": next(func(q *Payload) { q.Version++ }),
+		"iat":     next(func(q *Payload) { q.Iat -= 2 }),
+	} {
+		_, err := renewed(held, l, p)
+		wantErr(t, name, err, "renewal would change")
 	}
 }
 
