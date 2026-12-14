@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"iss\":\"claimward-devices\",\"aud\":\"a\",\"iat\":1,\"exp\":2,\"version\":1,\"devices\":[],\"revoked\":[],\"extra\":1}")

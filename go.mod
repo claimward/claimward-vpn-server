@@ -7,6 +7,7 @@ require (
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/go-authn/oidc v0.4.3
 	github.com/go-authn/wireguard v0.1.3
+	github.com/go-hamadryad/hamadryad v0.17.0
 	github.com/google/nftables v0.3.0
 	github.com/prometheus/client_golang v1.25.0
 	golang.org/x/net v0.62.0

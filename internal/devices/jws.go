@@ -47,7 +47,7 @@ var (
 // in names and never repeated within an object.
 func strictJSON(data []byte, names map[string]bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := walk(dec, 0, names); err != nil {
+	if err := walk(dec, 0, names, 0); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -56,7 +56,23 @@ func strictJSON(data []byte, names map[string]bool) error {
 	return nil
 }
 
-func walk(dec *json.Decoder, depth int, names map[string]bool) error {
+// arrayLimit is the element bound of the array that is the value of member k
+// of an object at the given depth; 0 means none. It is applied while walking,
+// before anything is decoded, so that a count bomb inside the size bound is
+// refused without allocating its elements.
+func arrayLimit(depth int, k string) int {
+	switch {
+	case depth == 0 && k == "devices":
+		return MaxDevices
+	case depth == 0 && k == "revoked":
+		return MaxTombstones
+	case depth == 2 && k == "subjects":
+		return MaxSubjects
+	}
+	return 0
+}
+
+func walk(dec *json.Decoder, depth int, names map[string]bool, limit int) error {
 	if depth > maxJSONDepth {
 		return errors.New("JSON nested too deeply")
 	}
@@ -84,13 +100,17 @@ func walk(dec *json.Decoder, depth int, names map[string]bool) error {
 				return fmt.Errorf("duplicate member %q", k)
 			}
 			seen[k] = true
-			if err := walk(dec, depth+1, names); err != nil {
+			if err := walk(dec, depth+1, names, arrayLimit(depth, k)); err != nil {
 				return err
 			}
 		}
 	case '[':
+		n := 0
 		for dec.More() {
-			if err := walk(dec, depth+1, names); err != nil {
+			if n++; limit > 0 && n > limit {
+				return fmt.Errorf("more than %d array elements", limit)
+			}
+			if err := walk(dec, depth+1, names, 0); err != nil {
 				return err
 			}
 		}
