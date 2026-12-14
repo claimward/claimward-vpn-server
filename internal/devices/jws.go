@@ -47,7 +47,8 @@ var (
 // in names and never repeated within an object.
 func strictJSON(data []byte, names map[string]bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := walk(dec, 0, names, 0); err != nil {
+	budget := len(data) // an array has at most one element per input byte, in all
+	if err := walk(dec, 0, names, 0, &budget); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -72,7 +73,7 @@ func arrayLimit(depth int, k string) int {
 	return 0
 }
 
-func walk(dec *json.Decoder, depth int, names map[string]bool, limit int) error {
+func walk(dec *json.Decoder, depth int, names map[string]bool, limit int, budget *int) error {
 	if depth > maxJSONDepth {
 		return errors.New("JSON nested too deeply")
 	}
@@ -100,7 +101,7 @@ func walk(dec *json.Decoder, depth int, names map[string]bool, limit int) error 
 				return fmt.Errorf("duplicate member %q", k)
 			}
 			seen[k] = true
-			if err := walk(dec, depth+1, names, arrayLimit(depth, k)); err != nil {
+			if err := walk(dec, depth+1, names, arrayLimit(depth, k), budget); err != nil {
 				return err
 			}
 		}
@@ -113,7 +114,10 @@ func walk(dec *json.Decoder, depth int, names map[string]bool, limit int) error 
 			if n++; limit > 0 && n > limit {
 				return fmt.Errorf("more than %d array elements", limit)
 			}
-			if err := walk(dec, depth+1, names, 0); err != nil {
+			if *budget--; *budget < 0 {
+				return errors.New("too many array elements")
+			}
+			if err := walk(dec, depth+1, names, 0, budget); err != nil {
 				return err
 			}
 		}

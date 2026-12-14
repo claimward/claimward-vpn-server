@@ -644,9 +644,20 @@ func TestRenewRefusesABadValidity(t *testing.T) {
 
 func TestStrictJSONArrayElementError(t *testing.T) {
 	err := strictJSON([]byte(`{"devices":[x]}`), payloadNames)
-	if err == nil || strings.Contains(err.Error(), "more than") {
-		t.Fatalf("malformed array element: %v", err)
+	wantErr(t, "malformed element", err, "invalid character")
+}
+
+// TestWalkBudget: the element budget is shared by every array of the
+// document, so nested arrays cannot multiply the work.
+func TestWalkBudget(t *testing.T) {
+	budget := 3
+	dec := json.NewDecoder(strings.NewReader(`[1,2,3]`))
+	if err := walk(dec, 0, payloadNames, 0, &budget); err != nil {
+		t.Fatalf("budget equal to the elements: %v", err)
 	}
+	budget = 2
+	dec = json.NewDecoder(strings.NewReader(`[1,2,3]`))
+	wantErr(t, "budget", walk(dec, 0, payloadNames, 0, &budget), "too many array elements")
 }
 
 func TestRenewRefusesAnInvalidHeldList(t *testing.T) {
