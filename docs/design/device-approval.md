@@ -1,0 +1,676 @@
+# Device approval: only administrator-approved machines may use the VPN
+
+Status: **design, not implemented**. Nothing in this document exists in the
+code yet. Line references are to `claimward-vpn-server` at `1aee187`
+(latest tag: v0.14.1) and to `claimward-vpn-client` `origin/main` as
+read on 2026-12-14.
+
+## 1. Scope and decisions already taken
+
+Decisions of the project owner (2026-12-14), which this design takes as fixed:
+
+- Machines are approved by an **administrator**. No MDM and no hardware
+  attestation for now.
+- Identity providers are OIDC.
+- The deployment is **two mutually independent OpenBSD servers**: no shared
+  database, no replication. The client fails over from one to the other
+  (separate work in `claimward-vpn-client`: an ordered group of equivalent
+  servers).
+
+What the design adds: a per-machine identity key that cannot be copied off
+the machine, a proof made with that key on every enrollment, and a list of
+approved machine keys, signed offline by the administrator, that each server
+reads.
+
+## 2. Threat model
+
+### 2.1 What exists today
+
+- The app generates the WireGuard key pair and keeps the private key in the
+  user's secret store; it hands it to the helper in `ConnectSpec`
+  (`pkg/hproto/hproto.go`). The key is copyable by any process of that user,
+  so it says nothing about the machine.
+- `POST /api/v1/enroll` (`internal/api/api.go:301-418`) admits any key
+  presented by an authenticated, registered identity that is a member of the
+  tenant, within `MAX_DEVICES_PER_SUBJECT` (`api.go:356-357`).
+- Request bodies are size-bounded and strict: `decode()` uses
+  `MaxBytesReader(…, 1<<16)` and `DisallowUnknownFields()`
+  (`api.go:530-532`).
+- Server state is in memory only and the OpenBSD child runs under
+  `pledge("stdio rpath inet dns")` with `unveil` of a fixed set of read-only
+  paths (`cmd/claimward-server/privsep_openbsd.go:26`, `:140-169`). The
+  server cannot write a file.
+
+Consequence: valid OIDC credentials are sufficient to join the VPN from any
+computer. That is the gap this design closes.
+
+### 2.2 Assets
+
+1. Network access granted by a tunnel (the tenant's routes).
+2. The approved-device list: its integrity (who is on it) and its freshness
+   (who was removed).
+3. The administrator's signing key.
+4. Each machine's identity key.
+
+### 2.3 Adversaries and what the design does about each
+
+| # | Adversary | Capability | Outcome with this design |
+|---|---|---|---|
+| A1 | Credential thief | Valid OIDC session of a legitimate user (phishing, token theft), own computer | Refused: the thief's machine key is not on the list. Their attempt shows up as a pending request the administrator does not recognise. |
+| A2 | Legitimate user, unapproved computer | Own credentials, personal laptop | Refused until an administrator approves that machine. |
+| A3 | User-level malware on an approved machine | Reads the user's secret store, talks to the helper socket | Cannot copy the machine key. Can still use the VPN **from that machine**. Can copy the WireGuard private key unless the helper holds it (section 7.6). |
+| A4 | Root on an approved machine | Everything on that machine | Can use the machine key in place (sign proofs), cannot export it. Out of scope beyond that: without attestation, approval certifies the machine, not the state of its software. |
+| A5 | Thief of an approved machine | The hardware, powered off | Needs an OIDC login as well. The administrator revokes the entry (section 7.5). |
+| A6 | Network attacker | Observes or relays TLS-protected traffic; holds a captured proof | A proof is bound to one server, one request, one WireGuard key, one bearer token and a server nonce (section 4.3). |
+| A7 | Compromise of one server or of its `admin-token` | Reads memory, serves the admin API | Cannot approve a machine for the **other** server: servers hold no signing key. The compromised server can of course admit anyone to itself. |
+| A8 | Attacker on the list's distribution path | Replaces the file on a server with another validly signed one | Can only replay an older signed list: bounded by the version floor and by list expiry (section 6.4). |
+| A9 | Dishonest legitimate user at approval time | Runs a modified client that presents a software key as the machine key | **Not prevented** (see 2.4). |
+
+### 2.4 Non-goals and accepted residual risk
+
+- **No proof that the key is in hardware.** Without attestation the server
+  sees a P-256 public key and a signature; it cannot tell a Secure Enclave
+  key from a file. The trust anchor is the administrator's act of approving
+  a fingerprint read **on the machine itself**. A9 can therefore have a
+  copyable key approved and move it to another computer. Closing this needs
+  attestation (EK-based TPM attestation, Apple Managed Device Attestation),
+  which is excluded for now; the wire format leaves room for it
+  (section 4.2, `att`).
+- **No device posture** (disk encryption, patch level, EDR).
+- **A compromised server** is not constrained by a check it runs itself.
+- Hiding from an authenticated user whether their machine is unknown or
+  revoked is not a goal; the two cases have distinct error codes.
+
+## 3. Point 1 — the machine identity key
+
+### 3.1 The key
+
+One ECDSA **P-256** key pair per machine, created inside the platform's key
+hardware and marked non-exportable:
+
+| Platform | Store | Required properties |
+|---|---|---|
+| macOS | Secure Enclave | Created in the enclave, permanent, usable without user presence by the helper |
+| Windows | TPM 2.0 through the Microsoft Platform Crypto Provider (CNG) | Machine key, export policy: none |
+| Linux | TPM 2.0 through `/dev/tpmrm0` | Created by the TPM under the owner hierarchy's storage key with `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `sign`, not `restricted` |
+
+Why these properties, from the sources opened:
+
+- Secure Enclave: Apple states it "is designed to keep sensitive user data
+  secure even when the Application Processor kernel becomes compromised"
+  [APPLE-SE]. It is present on all Apple silicon Macs and on Intel Macs
+  with a T2 chip, and on 2016-2017 Touch Bar MacBook Pro (T1) [APPLE-SE].
+- TPM 2.0: an object with `fixedParent` and `fixedTPM` both SET "was created
+  on a specific TPM and no duplicate of the object is possible"
+  [TPM-P1 §23.6, Table 23]. An asymmetric key must have its private part
+  generated by the TPM for this to hold: "an asymmetric key is required to
+  have its private key generated by the TPM or the object can be imported.
+  If it is imported, *fixedTPM* will not be SET" [TPM-P1 §25.2.3]. The key
+  is an unrestricted signing key because it signs data produced outside the
+  TPM [TPM-P1 §25.1.5, Table 25].
+- Windows: the Platform Crypto Provider is the KSP that puts a private key
+  under TPM protection, and Microsoft's own caveat applies to us exactly:
+  without attestation "there was no guarantee that a key is actually
+  protected by a TPM (someone can easily spoof a software KSP as a TPM KSP
+  with local administrator credentials)" [MS-TPMKA]. That is residual risk
+  A9 in Microsoft's words. Note for later: Windows TPM key attestation "only
+  works for RSA keys" [MS-TPMKA], so adding attestation on Windows will mean
+  a second, RSA key, not this one.
+
+P-256 is the common denominator: the task brief states that the Secure
+Enclave holds only P-256 keys. Apple's developer page that documents this
+restriction could not be read during this design (it returned only its
+title), and the Platform Security guide does not name curves, so **the first
+client task is a spike that confirms it** together with the daemon question
+in 3.2. A WireGuard (Curve25519) key cannot live in these stores; hence a
+separate key that **signs** a statement about the WireGuard key.
+
+### 3.2 Who holds it: the helper
+
+The helper, not the app.
+
+- The helper already performs every exchange with the server (enroll,
+  heartbeat, re-enroll) and is the only component whose behaviour the
+  machine's administrator bounds (server approval, client v0.11).
+- A key held by the app would be one key **per user account**: reachable by
+  every process of that user, and a machine with three accounts would be
+  three "machines" to approve.
+- A key held by root/SYSTEM is one key per machine and is unreachable for
+  A3.
+
+Cost and risk: on macOS a root LaunchDaemon has no user keychain; whether a
+daemon can create and use a permanent Secure Enclave key without a logged-in
+user's data-protection keychain is **not established** by anything opened
+for this design. It is the first thing to prove (client PR C3 starts with a
+spike). If it cannot, the fallback on macOS is a key created in the
+enclave by a per-machine agent with an access group restricted to the
+helper's code signature; the wire protocol is unaffected.
+
+The helper never returns the private key or a handle to it over its socket;
+it exposes one new read-only action, `machine`, returning the public key,
+its fingerprint and the protection class.
+
+### 3.3 No TPM / no Secure Enclave
+
+Recommendation: **refuse by default**, with a double opt-in for a software
+key.
+
+- Default: the helper reports `machine_key_unavailable` and enrollment on a
+  server that requires approval fails with a clear message.
+- Opt-in, both required:
+  1. on the machine, root sets `allow_software_machine_key` in the helper's
+     root-only configuration; the key is then a P-256 key in a root-only
+     file;
+  2. on the list, the administrator's entry for that machine says
+     `"protection": "software"`.
+- The proof carries the protection class the client declares (`prot`). The
+  server refuses a proof whose declared class differs from the list entry
+  (`device_protection_mismatch`). This is a consistency check for honest
+  clients and a prompt for the administrator, **not** a security boundary:
+  the value is self-declared (2.4).
+
+A software key is copyable by root on that machine. The administrator who
+writes `"software"` accepts for that entry exactly the situation the feature
+exists to remove; the list makes that visible and countable.
+
+## 4. Point 5 (part 1) — the proof
+
+### 4.1 Transport: a header, not a body field
+
+`Claimward-Device-Proof: <compact JWS>` on `POST /api/v1/enroll`.
+
+A new field in `EnrollRequest` would make every existing server answer
+`400 bad_request` (`DisallowUnknownFields`, `api.go:530-532`). A header is
+ignored by a server that does not know it, so a new client works unchanged
+against an old server. The construction follows DPoP [RFC9449 §4.2], adapted;
+it is not DPoP and does not claim conformance.
+
+### 4.2 Content
+
+JOSE header:
+
+| Field | Value |
+|---|---|
+| `typ` | `claimward-device-proof+jwt` (never `JWT`, so the token cannot be confused with an identity token; same precaution as `wireguard-peers+jwt` in `go-authn/wireguard` `list.go`) |
+| `alg` | `ES256`, nothing else accepted |
+| `jwk` | the machine public key: `kty` `EC`, `crv` `P-256`, `x`, `y` only |
+
+Claims:
+
+| Claim | Meaning | Server check |
+|---|---|---|
+| `htm` | HTTP method | equals the request's |
+| `htu` | target URI without query | equals `DEVICE_APPROVAL_ORIGIN` + path. The server has no notion of its own public URL today; this new setting is mandatory when approval is on. Each of the two servers has its own origin, so a proof for one is void at the other. |
+| `iat` | creation time | within ±60 s of server time |
+| `nonce` | server nonce | valid, unexpired (4.3) |
+| `wg` | WireGuard public key | equals `public_key` in the body |
+| `ath` | base64url SHA-256 of the bearer token | equals the hash of the presented token; binds the proof to the identity session, as DPoP's `ath` does [RFC9449 §4.2] |
+| `prot` | `secure-enclave`, `tpm` or `software` | equals the list entry's `protection` |
+| `att` | reserved for a future attestation statement | must be absent in this version |
+
+Verification is strict and bounded: exactly one such header (as
+[RFC9449 §4.3] requires of DPoP), at most 2048 bytes, three JWS segments,
+unknown header fields or claims refused, the point must be on the curve, the
+signature must be the 64-byte `r||s` form, low-level parsing done before any
+signature work. The verifier is a parser of attacker-controlled input and
+gets a fuzz target with a committed corpus.
+
+### 4.3 Freshness and replay
+
+[RFC9449 §11.2] describes the attack that matters here: whoever controls the
+client "can pre-generate DPoP proofs for specific endpoints arbitrarily far
+into the future"; the countermeasure is "server-provided nonce values that
+are not predictable by attackers". For us the attacker is A3/A4 with brief
+access to an approved machine, minting proofs for later use elsewhere. A
+timestamp alone does not stop that, so the nonce is mandatory.
+
+- The server answers a proof with no nonce or a stale one with
+  `401 use_device_nonce` and the header `Claimward-Device-Nonce`. The client
+  retries once with it. Every successful response also carries a fresh
+  nonce.
+- Nonces are stateless: `base64url(expiry || HMAC-SHA-256(k, expiry))` with
+  `k` drawn at start and kept in memory, lifetime 120 s. Nothing to store,
+  nothing to exhaust, and a restart only costs clients one retry. "Nonce
+  values MUST be unpredictable" [RFC9449 §8]: they are, to anyone without
+  `k`.
+- No `jti` cache. Within the 120 s a captured proof can be replayed only
+  together with the same bearer token, to the same server, for the same
+  WireGuard key, and the effect is the enrollment that already happened.
+  A cache would add attacker-reachable state for no gain. (DPoP makes `jti`
+  mandatory; this is one of the deliberate differences.)
+
+Pre-generation is thus limited to 120 s and to a nonce the attacker had to
+fetch while still on the machine.
+
+### 4.4 Fingerprint
+
+`fingerprint = SHA-256(0x04 || X || Y)`, the 65-byte uncompressed point.
+Lists and logs carry the full public key. Humans compare the **short form**:
+the first 100 bits in base32 (RFC 4648 alphabet, upper case), in four groups
+of five, prefixed: `CW-K7QF2-9XM4T-B3HLA-ZP6RD`. Forging a key that matches
+a given short form costs about 2^100 key generations.
+
+## 5. Point 2 — the approval workflow
+
+States of a machine key, as seen by a server: **unknown → pending →
+approved → revoked**. Only `approved` and `revoked` are durable, and they
+live in the signed list. `pending` is a convenience held in a server's
+memory.
+
+1. **Request.** The user signs in and connects. The helper sends the proof.
+   The server verifies the identity as today (`registered()`, tenant
+   membership) and then the proof. The key is not on the list: the answer is
+   `403 device_not_approved`, and the server records a pending request.
+2. **What the user sees.** "This computer is not approved yet. Give this
+   fingerprint to your administrator: `CW-K7QF2-…`", with a button that
+   exports an approval request (a small JSON file: public key, declared
+   protection, device name and OS, signed by the machine key). The same is
+   available as root from the helper's command line, which is what an
+   administrator standing at the machine should use.
+3. **What the administrator sees.** `GET /admin/api/devices/pending` on the
+   server the client reached (and the WebUI page built on it): fingerprint,
+   declared protection, device name and OS, the **authenticated** subject
+   and e-mail, first and last attempt, count.
+4. **Identification.** The administrator compares the short fingerprint
+   shown on the machine with the pending entry or the request file, through
+   a channel the requester does not control (in person, a call to a known
+   number). The device name is chosen by the requester and proves nothing;
+   the subject is authenticated; the fingerprint is the identity.
+5. **Approval.** On the administrator's workstation, `claimward-devices add`
+   takes the pending entry (fetched from the admin API) or the request file,
+   shows the fingerprint again, appends the entry, increments `version`,
+   signs. The administrator deploys the file to both servers.
+6. **Effect.** Each server picks up the new list within
+   `DEVICE_LIST_REFRESH` (default 60 s). The helper retries a
+   `device_not_approved` enrollment with back-off (1 min to 10 min) while
+   the user leaves the connection requested, so approval needs no action
+   from the user.
+7. **Revocation.** `claimward-devices revoke <fingerprint> --reason …` moves
+   the entry to `revoked`, increments `version`, signs; deploy. See 7.1.
+
+Pending requests are bounded because they are attacker-reachable memory:
+only an authenticated, registered tenant member can create one; at most
+`MAX_DEVICES_PER_SUBJECT` per subject and `DEVICE_PENDING_MAX` (default 256)
+in total, beyond which the answer is `429 too_many_pending` and nothing is
+stored; entries expire after 7 days and vanish at restart (the next attempt
+recreates them). Device name and OS are stored length-capped and must be
+escaped by the WebUI: they are attacker-chosen text shown to an
+administrator.
+
+## 6. Point 3 — where the approved list lives
+
+### 6.1 Options
+
+**A. One list, signed offline by the administrator, copied to each server.**
+**B. Per-server approval**: each server keeps its own approved set, changed
+through its admin API.
+
+| Criterion | A. Signed file | B. Per-server approval |
+|---|---|---|
+| Fits `pledge("stdio rpath inet dns")` | Yes: one more read-only `unveil` | No: needs `wpath cpath` and a writable directory, or approvals are lost at every restart (state is memory-only) |
+| Approvals per machine | One | Two, on two admin interfaces |
+| Servers agree | By construction (same file, `version` visible on both) | Nothing enforces it; drift shows up as "works on A, refused after failover to B" |
+| Revocation | One signed file, two copies; a missed copy is visible as a lower `version` | Two actions; a forgotten one leaves a silent hole |
+| Compromise of a server or of `admin-token` | Cannot approve anything (A7) | Approves machines on that server |
+| Compromise of the path that copies the file | Replay of an old list only (6.4) | n/a |
+| Audit | The list history is the audit trail; it can live in a repository | Two logs to merge |
+| Works with a server down | Yes; it reads the current file when it returns | The approval must be redone when it returns |
+| Cost | A signing key to keep, a signing tool, a deployment step, a list that expires | Persistent storage and its privilege on an exposed daemon |
+
+### 6.2 Recommendation: A
+
+The independence of the two servers is the reason. With no channel between
+them, the only way two servers hold the same decision is that the decision
+is an object produced once, elsewhere, and verifiable by each. A signed file
+is that object. It also keeps the exposed daemon read-only, keeps the
+approval authority off the Internet-facing hosts, and makes failover safe by
+construction. Option B is rejected: it widens the pledge of a daemon whose
+hardening is a feature of the project, doubles every administrative act, and
+its failure mode (drift) is silent until the day of a failover.
+
+Prior art in this code base: the registered-key list of `go-authn/wireguard`
+(v0.1.3, `list.go`), consumed by `internal/peers/peers.go`: a typed JWT, a
+`version` that only increases, an expiry, and "no list rather than a stale
+one".
+
+### 6.3 Data model
+
+File: a compact JWS, `typ` `claimward-devices+jwt`, `alg` `EdDSA`
+(Ed25519). Payload:
+
+```json
+{
+  "iss": "claimward-devices",
+  "aud": "vpn.example.org",
+  "iat": 1797250000,
+  "exp": 1799842000,
+  "version": 42,
+  "devices": [
+    {
+      "key": {"kty": "EC", "crv": "P-256", "x": "…", "y": "…"},
+      "label": "LAB-0142 (room 214)",
+      "protection": "secure-enclave",
+      "subjects": ["https://idp.example.org#3f1c…"],
+      "approved_at": 1797250000,
+      "approved_by": "alice",
+      "exp": 0
+    }
+  ],
+  "revoked": [
+    {"fingerprint": "…64 hex…", "revoked_at": 1797260000, "reason": "lost"}
+  ]
+}
+```
+
+- `aud` names the deployment and is the same on both servers
+  (`DEVICE_LIST_AUDIENCE`); a list signed for another deployment with the
+  same key is refused.
+- `version` is a counter incremented on every change.
+- `subjects`: empty means any identity the server admits; otherwise only
+  those (7.7). The format is the server's subject, `issuer#sub`.
+- per-entry `exp`: 0 for none; otherwise the machine stops being approved at
+  that time (loan machines, contractors).
+- `revoked` keeps tombstones so that a revoked machine gets
+  `device_revoked`, is not re-listed as pending, and cannot be re-added by
+  mistake (`add` refuses a tombstoned fingerprint without `--reinstate`).
+- Verification keys: `DEVICE_LIST_KEYS_FILE`, one or more Ed25519 public
+  keys. It is not secret but it is the root of trust: owned by root, not
+  writable by the server's user, checked with the same ownership and mode
+  rules as the credentials directory.
+
+Parser bounds, all refusals: file over 1 MiB; more than 10 000 devices or
+10 000 tombstones; unknown fields; duplicate key; a key present in both
+`devices` and `revoked`; `label` over 128 bytes; point not on the curve. The
+parser gets a fuzz target and a bomb test under a memory limit, as
+`PROVIDERS_FILE` has (#91).
+
+### 6.4 Freshness, rollback, expiry
+
+- A server keeps the highest `version` it has accepted and refuses a lower
+  one, as `go-authn/wireguard` gateways do.
+- That memory does not survive a restart, and the server cannot write.
+  Therefore `DEVICE_LIST_MIN_VERSION`, a start-time setting: the server
+  refuses any list below it. The deployment step for a **revocation** copies
+  the list and raises this floor; the signing tool prints the value.
+- Without the floor, A8 needs both write access to the file on the server
+  and a restart, and gains at most the remaining validity of an older list.
+- `exp` bounds that and bounds a server that stopped receiving updates.
+  Recommended validity: **30 days**, re-signed by a scheduled
+  `claimward-devices resign` on the administrator's side. An expired or
+  missing list is **fail closed**: `503 device_list_unavailable` for new
+  enrollments. The admin overview and the log warn from 7 days before
+  expiry. Existing tunnels are not cut by expiry alone; they end with their
+  leases (heartbeats are refused), the behaviour `internal/peers` already
+  has for the registered-key list.
+
+The validity period is the price of offline signing: a long one weakens
+rollback protection, a short one turns a forgotten signature into an outage
+of both servers at once. It is an open question (section 10).
+
+### 6.5 Reading the file on OpenBSD
+
+The child adds the list and the keys file to its `unveil` set, read-only,
+and re-reads the list every `DEVICE_LIST_REFRESH`. No new pledge promise.
+Nothing in the server re-reads a file after start today (`TENANTS_FILE` is
+loaded once, `main.go:174`), so this is new behaviour to test **on
+OpenBSD**: whether a file replaced by `rename(2)` is still readable through
+a file-level `unveil` is not established here. If it is not, the server
+unveils a dedicated directory instead and the deployment renames within it.
+
+## 7. Point 4 — life cycle
+
+### 7.1 Revocation latency
+
+`latency = time to sign and copy + DEVICE_LIST_REFRESH (≤ 60 s)`.
+
+`store.Peer` gains `Machine` (the fingerprint). When a new list is accepted
+the server runs the same sweep it runs for the registered-key list
+(`Reconcile`, `api.go:117-143`): every peer whose machine is no longer
+approved, or no longer approved for its subject, is removed from `wg0` and
+from the firewall **immediately**, not at lease end. Its next heartbeat gets
+`404 not_enrolled`, the helper re-enrolls, gets `403 device_revoked` and
+takes the tunnel down. The gRPC `Watch` re-authorisation (every 15 s) checks
+the same thing.
+
+A server the new list did not reach keeps admitting the machine until the
+list it holds expires. The two servers' `version` values are shown in the
+admin overview; comparing them is the operator's check that a revocation
+landed on both.
+
+### 7.2 Replay
+
+Covered in 4.3. Replaying the **list** is covered in 6.4.
+
+### 7.3 Rotation
+
+- **Machine key**: a new key is a new fingerprint and needs a new approval;
+  there is no continuity mechanism, on purpose. `helper machine rotate`
+  requires local administrator consent, like server approval.
+- **Administrator signing key**: the keys file holds several keys. Add the
+  new one on both servers, sign with it, remove the old one. A compromised
+  signing key is handled the same way, immediately, plus a review of the
+  list history.
+- **WireGuard key**: unchanged, free to rotate; each enrollment binds the
+  current one.
+
+### 7.4 Reinstall
+
+The key is a created key, not one re-derived from the TPM's primary seed,
+and its wrapped blob (Linux), provider entry (Windows) or keychain item
+(macOS) is lost with the system. A reinstalled machine is therefore a new
+machine and must be approved again; the administrator revokes the old entry.
+The alternative (a primary key re-derived from a fixed template, which
+survives reinstall [TPM-P1 §23.7]) was considered and rejected: a reinstall
+is exactly when the machine may have changed hands.
+
+### 7.5 Lost or stolen machine
+
+Revoke the entry (7.1) and, independently, end the user's sessions at the
+identity provider. Until both servers hold the new list, the thief still
+needs a valid OIDC login. Disk encryption is outside this design but is what
+protects a powered-off machine's cached session.
+
+### 7.6 The WireGuard key remains copyable — recommended companion change
+
+Finding, **inferred from the documentation and `pkg/hproto`, not
+reproduced**; severity **high for this feature's goal**. The proof binds the
+*enrollment* to the machine. The data plane is bound to the WireGuard
+private key, which the app generates and stores in the user's secret store.
+A3 can copy it after a legitimate enrollment and bring up the tunnel on
+another computer, while the approved machine keeps the lease alive.
+
+Recommendation: when a server requires approval, the **helper generates the
+WireGuard key pair** and keeps the private key in root memory (optionally
+sealed to a root-only file), never returning it to the app. `ConnectSpec`
+then carries no private key for such servers. This is a client-only change
+and is part of the plan (C7); without it the feature stops a credential
+thief (A1, A2) but not malware on an approved machine.
+
+### 7.7 An approved machine used by another identity
+
+Recommendation: **bind by default, shared by exception.**
+`claimward-devices add` writes the requesting subject into `subjects`;
+`--any-user` leaves it empty for shared machines (teaching rooms,
+instrument PCs). A bound machine presented by another identity gets
+`403 device_not_for_identity`. Reason: an unbound list turns every approved
+machine into a place from which any stolen credential works, which is A1
+with one extra step. The existing rules still apply on top: a WireGuard key
+belongs to one identity (`409 key_taken`) and the per-subject cap holds. A
+new cap, `MAX_PEERS_PER_MACHINE` (default 5), bounds what one machine key
+can enroll.
+
+## 8. Point 5 (part 2) — wire, configuration, compatibility
+
+### 8.1 Server settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DEVICE_APPROVAL` | `off` | `off`: today's behaviour, the proof header is ignored. `report`: proofs are verified and logged, pending requests are recorded, **nobody is refused**. `required`: enforcement. |
+| `DEVICE_APPROVAL_ORIGIN` | — | This server's `https://host[:port]`, for `htu`. Required unless `off`. |
+| `DEVICE_LIST_FILE` | — | The signed list. Required unless `off`. |
+| `DEVICE_LIST_KEYS_FILE` | — | Verification keys. Required unless `off`. |
+| `DEVICE_LIST_AUDIENCE` | — | Expected `aud`. Required unless `off`. |
+| `DEVICE_LIST_MIN_VERSION` | `0` | Version floor. |
+| `DEVICE_LIST_REFRESH` | `60s` | Re-read interval. |
+| `DEVICE_PENDING_MAX` | `256` | Pending requests kept. |
+| `MAX_PEERS_PER_MACHINE` | `5` | Peers per machine key. |
+
+An unknown value, or a required setting missing, refuses to start, like
+every other setting. `report` exists for the roll-out: it collects every
+fingerprint in use before anything is refused.
+
+### 8.2 Enrollment order
+
+`decode → key → registered() → tenant` as today, then: proof present and
+valid → list available → machine approved, not revoked, right protection,
+right subject → per-machine cap → the existing lock, `key_taken`, cap,
+allocation. The device checks come **after** identity and tenant, so only
+an identity the server already admits can cost it a signature verification
+or a pending slot, and **before** allocation.
+
+### 8.3 New errors (`ErrorResponse`, unchanged shape)
+
+| Status | Code | When | Helper behaviour |
+|---|---|---|---|
+| 401 | `use_device_nonce` | nonce missing or stale; `Claimward-Device-Nonce` set | retry once at once |
+| 403 | `device_proof_required` | approval required, no proof header | tunnel down; "this server requires a newer client" on an old client, since old helpers already stop on `403` |
+| 403 | `invalid_device_proof` | malformed, bad signature, wrong `htu`/`htm`/`wg`/`ath`/`iat` | tunnel down |
+| 403 | `device_not_approved` | key unknown; pending recorded | show fingerprint, retry with back-off |
+| 403 | `device_revoked` | key tombstoned | tunnel down, no retry |
+| 403 | `device_not_for_identity` | entry bound to other subjects | tunnel down |
+| 403 | `device_protection_mismatch` | `prot` differs from the entry | tunnel down |
+| 429 | `too_many_pending` | pending store or per-machine cap full | back-off |
+| 503 | `device_list_unavailable` | list missing, invalid or expired | retry, fail over to the other server |
+
+`device_proof_required` is `403`, not `401`, on purpose: current helpers
+retry on `401` and stop on `403`; an old client must stop with a message,
+not loop. New helpers must branch on the code before the status, because
+`use_device_nonce` is a `401` they must not treat as an expired token.
+
+Heartbeat is unchanged on the wire: it carries no proof. A revoked machine's
+peer is already gone and the existing `404 not_enrolled` path leads the
+helper to a re-enrollment that is refused (7.1).
+
+### 8.4 Discovery
+
+The discovery document gains an optional member,
+`"device_approval": {"mode": "required", "alg": ["ES256"]}`. Clients decode
+discovery leniently and only check the version (`pkg/discovery`,
+`discovery.go:79`), so no version bump. The helper uses it to create the
+machine key only when a server asks for it and to **send the proof only to
+servers that ask**: the machine public key is a stable identifier and should
+not be handed to servers that have no use for it. The field is advisory;
+enforcement is the server's. It is not part of the helper's discovery
+identity, so turning approval on does not make users re-approve the server.
+
+### 8.5 Admin API (bearer `admin-token`, as today)
+
+- `GET /admin/api/devices` — list status (`version`, `iat`, `exp`, counts,
+  load error if any) and entries.
+- `GET /admin/api/devices/pending` — pending requests.
+- `DELETE /admin/api/devices/pending/{fingerprint}` — discard one.
+
+There is deliberately **no approve endpoint**: the server holds no signing
+key (A7).
+
+### 8.6 Compatibility matrix
+
+| Client | Server `off` | Server `report` | Server `required` |
+|---|---|---|---|
+| Old (no proof) | works | works, logged as "no proof" | `403 device_proof_required` |
+| New | works (proof not sent: discovery does not ask) | works, pending recorded | works if approved |
+| New, against an old server | works (header never sent; ignored if it were) | — | — |
+
+The wire constants live in `claimward-vpn-client/pkg/protocol`, which the
+server imports (pinned at v0.9.0 today): the client release that adds them
+comes first.
+
+## 9. Implementation plan
+
+Client (`claimward/claimward-vpn-client`):
+
+- **C1** `pkg/protocol`: header names, error codes, discovery member.
+  Release.
+- **C2** `pkg/deviceproof`: build and verify the proof, fingerprint, short
+  form; fuzz target. Shared with the server. `pkg/machinekey`: interface and
+  the software backend.
+- **C3** macOS Secure Enclave backend. Starts with the spike of 3.1/3.2.
+- **C4** Windows Platform Crypto Provider backend.
+- **C5** Linux TPM 2.0 backend.
+- **C6** Helper: nonce retry, new error handling and back-off, `machine`
+  action and command line, request export; app: the "awaiting approval"
+  screen.
+- **C7** Helper-generated WireGuard key for approval-requiring servers
+  (7.6).
+- **C8** Documentation (`claimward/docs`), README, landing page.
+
+Server (`claimward/claimward-vpn-server`):
+
+- **S1** `internal/devices`: list format, verification, bounds; fuzz and
+  bomb tests. `cmd/claimward-devices`: `add`, `revoke`, `resign`, `show`,
+  `keygen`.
+- **S2** Settings, `unveil`, periodic reload, version floor, fail-closed
+  status; OpenBSD test of 6.5.
+- **S3** Enrollment: nonce, proof verification (from C2), approval checks,
+  pending store, `store.Peer.Machine`, sweep on reload, `report` mode.
+  Needs C1 and C2 released.
+- **S4** Admin API and WebUI page.
+- **S5** Documentation (operations, protocol reference including the
+  `429 too_many_devices` row the error table lacks today), README, landing
+  page.
+
+Order: C1, C2 → S1, S2 → S3 → S4; C3-C6 in parallel with S1-S3; deployment
+goes `off` → `report` → `required`.
+
+## 10. Open questions for the project owner
+
+1. **No TPM / no Secure Enclave**: refuse, or the double opt-in of 3.3?
+2. **Binding**: bound to the requesting identity by default (7.7), or
+   machine-only?
+3. **List validity**: 30 days with scheduled re-signing, or another value?
+   Who re-signs, and from where?
+4. **Signing key custody**: a file on the administrator's workstation, or a
+   hardware token? One administrator or several keys?
+5. **Distribution** to the two servers: by hand, or the existing
+   configuration management? Is raising `DEVICE_LIST_MIN_VERSION` on
+   revocation acceptable as a deployment step?
+6. **Helper-held WireGuard key** (7.6): in the first release, or later?
+7. **One machine key per machine, or one per server group?** Per group
+   avoids one identifier across unrelated deployments, and needs the group
+   identity from the failover work.
+8. **Proof on heartbeat** as well? Not needed for revocation (7.1); it would
+   only stop a lease being extended from elsewhere with a stolen bearer
+   token.
+
+## 11. What was verified and what was not
+
+Nothing here was run. Every statement about current behaviour comes from
+reading the cited source or documentation; every statement about the
+proposed behaviour is a requirement. Explicitly **not established**, each
+with the task that settles it: Secure Enclave access from a root daemon and
+the P-256 restriction (C3 spike); `rename(2)` under a file-level `unveil`
+(S2); nothing about Windows or Linux TPM libraries in Go was evaluated.
+
+## 12. Bibliography (opened on 2026-12-14)
+
+- [RFC9449] D. Fett et al., *OAuth 2.0 Demonstrating Proof of Possession
+  (DPoP)*, RFC 9449, §4.2, §4.3, §8, §9, §11.1, §11.2.
+  <https://www.rfc-editor.org/rfc/rfc9449>
+- [APPLE-SE] Apple, *Apple Platform Security — Secure Enclave*.
+  <https://support.apple.com/guide/security/secure-enclave-sec59b0b31ff/web>
+- [TPM-P1] Trusted Computing Group, *Trusted Platform Module Library,
+  Part 1: Architecture*, Family "2.0", Level 00, Revision 01.83
+  (January 25, 2024), §23.3.1, §23.6 (Table 23), §23.7, §25.1.5 (Table 25),
+  §25.2.3.
+- [MS-TPMKA] Microsoft, *TPM Key Attestation*.
+  <https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/component-updates/tpm-key-attestation>
+- `claimward/docs` `content/en/`: `architecture.md`, `components/server.md`,
+  `components/client.md`, `components/helper.md`, `reference/protocol.md`,
+  `operations.md`, `server-approval.md`.
+- `go-authn/wireguard` v0.1.3, `list.go`; this repository,
+  `internal/peers/peers.go`.
+
+Requested but not readable: Apple Developer, *Protecting keys with the
+Secure Enclave* (the page returned only its title). Not opened and not
+relied upon: RFC 7638 (JWK thumbprint; the fingerprint is defined in 4.4
+instead), `identity-providers.md`, `tenants.md`.
