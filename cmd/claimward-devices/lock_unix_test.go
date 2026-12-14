@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,8 +64,9 @@ func TestLockRefusesASymlinkedLockFile(t *testing.T) {
 }
 
 func TestLockNeedsTheDirectory(t *testing.T) {
-	if _, err := lockList(filepath.Join(t.TempDir(), "missing", "devices.jws")); err == nil {
-		t.Fatal("locked in a directory that does not exist")
+	_, err := lockList(filepath.Join(t.TempDir(), "missing", "devices.jws"))
+	if err == nil || !errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "is locked") {
+		t.Fatalf("locked in a directory that does not exist: %v", err)
 	}
 }
 

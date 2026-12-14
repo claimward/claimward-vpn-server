@@ -373,6 +373,15 @@ func TestSaveFailures(t *testing.T) {
 	rename = os.Rename
 
 	// The renewed list must keep the entries: a signer that drops one is caught.
+	// A renewal that is not a valid list is refused before anything is written.
+	seam(t, &renewList, func(h *devices.List, n time.Time, v time.Duration) (devices.Payload, error) {
+		p, err := devices.Renew(h, n, v)
+		p.Version = devices.MaxVersion + 1
+		return p, err
+	})
+	wantSub(t, "invalid", fails(t, now, s.base("sign")...), "version must be")
+	unchanged("invalid")
+
 	// It is refused before anything is written.
 	seam(t, &renewList, func(h *devices.List, n time.Time, v time.Duration) (devices.Payload, error) {
 		p, err := devices.Renew(h, n, v)
