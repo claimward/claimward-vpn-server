@@ -1,6 +1,6 @@
 # Device approval: only administrator-approved machines may use the VPN
 
-Status: **design, not implemented**. Nothing in this document exists in the
+Status: **design, decisions taken (section 10b), implementation in progress**. Nothing in this document exists in the
 code yet. Line references are to `claimward-vpn-server` at `1aee187`
 (latest tag: v0.14.1) and to `claimward-vpn-client` `origin/main` as
 read on 2026-12-14.
@@ -641,6 +641,38 @@ goes `off` → `report` → `required`.
 8. **Proof on heartbeat** as well? Not needed for revocation (7.1); it would
    only stop a lease being extended from elsewhere with a stolen bearer
    token.
+
+## 10b. Decisions (project owner, delegated, 2026-12-14)
+
+The questions of section 10 are answered as follows; these decisions are
+fixed for the implementation.
+
+1. **No TPM / Secure Enclave**: refuse by default, double opt-in of 3.3 for a
+   software key.
+2. **Binding**: approval is bound to the requesting identity (7.7); `--any-user`
+   is the exception.
+3. **List validity**: 30 days, re-signed by the administrator before expiry.
+   A list is versioned, expiring, JWS-signed; fail closed (6.4).
+4. **Signing key**: ONE administrator, ONE Ed25519 key kept in a FILE on the
+   administrator's workstation; the list is signed OFFLINE. A hardware token
+   comes later and needs no format change (the keys file already takes
+   several keys).
+5. **Distribution**: the deploy chain copies the same signed list to each of
+   the two independent servers. A revocation raises
+   `DEVICE_LIST_MIN_VERSION` (start-time version floor) as a deployment
+   step; the signing tool prints the value.
+6. **Helper-held WireGuard key** (7.6): not part of the server work; client C7.
+7. **One machine key per machine** (not per server group).
+8. **No proof on heartbeat.**
+9. **`DEVICE_APPROVAL`** is `off | report | required`; default `off`, so
+   today's behaviour is unchanged.
+10. **Proof at enrollment only.**
+
+Naming: the tool is `claimward-devices` with subcommands `keygen`, `sign`
+(the `resign` of section 9: re-sign the current list with a new `iat`/`exp`
+and the same `version` unless entries changed), `approve` (the `add` of
+sections 5 and 7.7), `revoke` and `show`. Wherever this document says `add`
+or `resign`, read `approve` or `sign`.
 
 ## 11. What was verified and what was not
 
