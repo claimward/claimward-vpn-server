@@ -21,6 +21,7 @@ import (
 var (
 	clock      = time.Now
 	signList   = devices.Sign
+	loadSigner = devices.LoadPrivateKey
 	verifyList = devices.Verify
 	genKey     = ed25519.GenerateKey
 	rename     = os.Rename
@@ -112,7 +113,7 @@ func (t *tool) held(allowExpired bool) (*devices.List, error) {
 // save signs p, checks that the result verifies and is not older than the
 // held list, and replaces the file atomically (temp file, rename).
 func (t *tool) save(held *devices.List, p devices.Payload) (*devices.List, error) {
-	priv, err := devices.LoadPrivateKey(t.signingKey)
+	priv, err := loadSigner(t.signingKey)
 	if err != nil {
 		return nil, err
 	}

@@ -316,6 +316,14 @@ func TestSaveFailures(t *testing.T) {
 		signList = orig
 	}
 
+	// The signing key is read again to sign: a failure there is passed through.
+	seam(t, &loadSigner, func(string) (ed25519.PrivateKey, error) { return nil, errSeam })
+	if err := fails(t, now, s.base("sign")...); !errors.Is(err, errSeam) {
+		t.Fatalf("signing key: %v", err)
+	}
+	unchanged("signing key")
+	loadSigner = devices.LoadPrivateKey
+
 	// The signed list is read back; a list that does not verify is refused.
 	seam(t, &verifyList, func([]byte, []ed25519.PublicKey, devices.Options) (*devices.List, error) { return nil, errSeam })
 	err = fails(t, now, s.base("sign")...)
