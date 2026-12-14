@@ -643,7 +643,7 @@ func TestRenewRefusesABadValidity(t *testing.T) {
 }
 
 func TestStrictJSONArrayElementError(t *testing.T) {
-	err := strictJSON([]byte(`{"devices":[}`), payloadNames)
+	err := strictJSON([]byte(`{"devices":[x]}`), payloadNames)
 	if err == nil || strings.Contains(err.Error(), "more than") {
 		t.Fatalf("malformed array element: %v", err)
 	}
