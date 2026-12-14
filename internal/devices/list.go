@@ -25,8 +25,9 @@ const (
 	MaxReason      = 256 // bytes
 	MaxSubjects    = 100 // per device
 	MaxSubjectLen  = 512 // bytes
-	MaxValidityDay = 400 // iat to exp, days
-	MaxClockSkew   = 60  // seconds an iat may lie in the future
+	MaxValidityDay = 31  // iat to exp, days (30 plus a day of slack, 6.6.11)
+	MaxVersion     = 1<<53 - 1
+	MaxClockSkew   = 60 // seconds an iat may lie in the future
 	Issuer         = "claimward-devices"
 	Typ            = "claimward-devices+jwt"
 )
@@ -116,8 +117,8 @@ func NewList(p Payload) (*List, error) {
 	if p.Exp-p.Iat > MaxValidityDay*86400 {
 		return nil, invalid("validity exceeds %d days", MaxValidityDay)
 	}
-	if p.Version == 0 {
-		return nil, invalid("version must be at least 1")
+	if p.Version > MaxVersion {
+		return nil, invalid("version must be an integer in [0, 2^53-1]")
 	}
 	if len(p.Devices) > MaxDevices {
 		return nil, invalid("more than %d devices", MaxDevices)

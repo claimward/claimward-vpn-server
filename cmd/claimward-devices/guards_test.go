@@ -373,11 +373,14 @@ func TestSaveFailures(t *testing.T) {
 	rename = os.Rename
 
 	// The renewed list must keep the entries: a signer that drops one is caught.
-	seam(t, &signList, func(p devices.Payload, k ed25519.PrivateKey) ([]byte, error) {
+	// It is refused before anything is written.
+	seam(t, &renewList, func(h *devices.List, n time.Time, v time.Duration) (devices.Payload, error) {
+		p, err := devices.Renew(h, n, v)
 		p.Devices = nil
-		return orig(p, k)
+		return p, err
 	})
 	wantSub(t, "entries", fails(t, now, s.base("sign")...), "differs from the held one")
+	unchanged("entries")
 }
 
 // failingTemp fails one step of the temp file's life.

@@ -247,6 +247,17 @@ func TestShowWithKeysFileAndRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := filepath.Join(e.dir, "keys")
+	// The ownership rule (root only) is pinned in internal/devices; here the
+	// test's own file stands in for the root-owned one.
+	oldLoad := loadKeys
+	t.Cleanup(func() { loadKeys = oldLoad })
+	loadKeys = func(path string) ([]ed25519.PublicKey, error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return devices.ParseKeys(data)
+	}
 	line := "# signing key\n" + devices.FormatPublicKey(priv.Public().(ed25519.PublicKey)) + "\n"
 	if err := os.WriteFile(keys, []byte(line), 0o644); err != nil {
 		t.Fatal(err)

@@ -45,46 +45,6 @@ func TestParseKeys(t *testing.T) {
 	}
 }
 
-func TestLoadKeysChecksTheFile(t *testing.T) {
-	dir := t.TempDir()
-	a, _ := admin(t)
-	line := []byte(FormatPublicKey(a) + "\n")
-	write := func(name string, mode os.FileMode) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, line, mode); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, mode); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	if _, err := LoadKeys(write("ok", 0o644)); err != nil {
-		t.Errorf("0644 own file refused: %v", err)
-	}
-	if _, err := LoadKeys(write("ok400", 0o400)); err != nil {
-		t.Errorf("0400 own file refused: %v", err)
-	}
-	for name, mode := range map[string]os.FileMode{"gw": 0o664, "ow": 0o646} {
-		if _, err := LoadKeys(write(name, mode)); err == nil || !strings.Contains(err.Error(), "writable by group or other") {
-			t.Errorf("mode %o: %v", mode, err)
-		}
-	}
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(filepath.Join(dir, "ok"), link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadKeys(link); err == nil {
-		t.Error("symbolic link followed")
-	}
-	if _, err := LoadKeys(dir); err == nil {
-		t.Error("directory accepted")
-	}
-	if _, err := LoadKeys(filepath.Join(dir, "missing")); err == nil {
-		t.Error("missing file accepted")
-	}
-}
-
 func TestPrivateKeyFile(t *testing.T) {
 	dir := t.TempDir()
 	_, priv := admin(t)

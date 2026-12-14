@@ -25,6 +25,8 @@ var (
 	verifyList = devices.Verify
 	genKey     = ed25519.GenerateKey
 	rename     = os.Rename
+	loadKeys   = devices.LoadKeys
+	renewList  = devices.Renew
 
 	currentUser = user.Current
 
@@ -85,7 +87,7 @@ func (t *tool) need(list, key, aud bool) error {
 // verifyKeys are the public keys a held list is checked against.
 func (t *tool) verifyKeys() ([]ed25519.PublicKey, error) {
 	if t.keysFile != "" {
-		return devices.LoadKeys(t.keysFile)
+		return loadKeys(t.keysFile)
 	}
 	if t.signingKey == "" {
 		return nil, errors.New("--signing-key or --keys is required")
@@ -306,6 +308,16 @@ func (t *tool) approveCmd() *cobra.Command {
 			if approvedBy == "" {
 				approvedBy = osUser()
 			}
+			who := "any user"
+			if len(subjects) > 0 {
+				who = fmt.Sprint(subjects)
+			}
+			fmt.Fprintf(out, "approving %q (%s) for %s\n", label, protection, who)
+			unlock, err := lockList(t.list)
+			if err != nil {
+				return err
+			}
+			defer unlock()
 			var held *devices.List
 			if create {
 				if _, err := os.Lstat(t.list); err == nil {
@@ -369,6 +381,11 @@ func (t *tool) revokeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			unlock, err := lockList(t.list)
+			if err != nil {
+				return err
+			}
+			defer unlock()
 			held, err := t.held(true)
 			if err != nil {
 				return err
@@ -407,20 +424,29 @@ func (t *tool) signCmd() *cobra.Command {
 			if err := t.need(true, true, true); err != nil {
 				return err
 			}
+			unlock, err := lockList(t.list)
+			if err != nil {
+				return err
+			}
+			defer unlock()
 			held, err := t.held(true)
 			if err != nil {
 				return err
 			}
-			p, err := devices.Renew(held, clock(), validity)
+			p, err := renewList(held, clock(), validity)
 			if err != nil {
 				return err
+			}
+			cand, err := devices.NewList(p)
+			if err != nil {
+				return err
+			}
+			if !devices.SameEntries(held, cand) {
+				return errors.New("internal error: the renewed list differs from the held one")
 			}
 			l, err := t.save(held, p)
 			if err != nil {
 				return err
-			}
-			if !devices.SameEntries(held, l) {
-				return errors.New("internal error: the renewed list differs from the held one")
 			}
 			report(cmd.OutOrStdout(), l, devices.Result{})
 			return nil

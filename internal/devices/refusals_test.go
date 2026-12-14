@@ -62,7 +62,9 @@ func TestNewListGuards(t *testing.T) {
 		{"exp before iat", func(p *Payload) { p.Exp = p.Iat - 1 }, "exp must be greater"},
 		{"validity max", func(p *Payload) { p.Exp = p.Iat + MaxValidityDay*86400 }, ""},
 		{"validity over", func(p *Payload) { p.Exp = p.Iat + MaxValidityDay*86400 + 1 }, "validity exceeds"},
-		{"version zero", func(p *Payload) { p.Version = 0 }, "version must be"},
+		{"version zero", func(p *Payload) { p.Version = 0 }, ""},
+		{"version max", func(p *Payload) { p.Version = MaxVersion }, ""},
+		{"version over", func(p *Payload) { p.Version = MaxVersion + 1 }, "version must be"},
 		{"reason 256", func(p *Payload) {
 			p.Revoked = []Tombstone{{Fingerprint: strings.Repeat("0", 64), Reason: strings.Repeat("r", MaxReason)}}
 		}, ""},
@@ -286,7 +288,7 @@ func TestSignGuards(t *testing.T) {
 	_, err := Sign(goodPayload(t), priv[:31])
 	wantErr(t, "short key", err, "not an Ed25519")
 	p := goodPayload(t)
-	p.Version = 0
+	p.Version = MaxVersion + 1
 	_, err = Sign(p, priv)
 	wantErr(t, "invalid payload", err, "version must be")
 
@@ -666,7 +668,7 @@ func TestWalkBudget(t *testing.T) {
 
 func TestRenewRefusesAnInvalidHeldList(t *testing.T) {
 	p := goodPayload(t)
-	p.Version = 0
+	p.Version = MaxVersion + 1
 	_, err := Renew(&List{Payload: p}, t0, DefaultValidity)
 	wantErr(t, "version", err, "version must be")
 }

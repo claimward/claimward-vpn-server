@@ -220,8 +220,9 @@ func TestStrictParser(t *testing.T) {
 	if _, err := Verify(signRaw(priv, okHdr, okPay), keys, opts); err != nil {
 		t.Fatalf("baseline: %v", err)
 	}
-	if _, err := Verify(signRaw(priv, `{"alg":"EdDSA","typ":"claimward-devices+jwt","kid":"anything"}`, okPay), keys, opts); err != nil {
-		t.Fatalf("kid must be ignored: %v", err)
+	_, err := Verify(signRaw(priv, `{"alg":"EdDSA","typ":"claimward-devices+jwt","kid":"anything"}`, okPay), keys, opts)
+	if err == nil || !strings.Contains(err.Error(), `unknown member "kid"`) {
+		t.Fatalf("kid must be refused as an unknown member: %v", err)
 	}
 	hdrs := map[string]string{
 		"alg none":      `{"alg":"none","typ":"claimward-devices+jwt"}`,

@@ -56,8 +56,24 @@ func bombFiles(t *testing.T) map[string]string {
 	// A nesting bomb: refused by the depth bound before anything is built.
 	out["payload-deep"] = write("deep.json", []byte(`{"devices":`+strings.Repeat("[", MaxFileSize/2-16)+strings.Repeat("]", MaxFileSize/2-16)+`}`))
 	// A keys file of many keys (the count bound), under its size bound.
-	out["keys-count"] = write("count.keys", []byte(strings.Repeat("ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n", 1000)))
+	// Distinct valid keys, so that the refusal is the count and not a duplicate.
+	var many strings.Builder
+	for i := 0; i <= MaxKeys; i++ {
+		k, _ := admin(t)
+		many.WriteString(FormatPublicKey(k) + "\n")
+	}
+	out["keys-count"] = write("count.keys", []byte(many.String()))
 	return out
+}
+
+// bombReason is the refusal each bomb must get: a bomb refused for another
+// reason proves nothing about its bound.
+var bombReason = map[string]string{
+	"list-sparse":   "larger than",
+	"keys-sparse":   "larger than",
+	"payload-count": "more than 10000 array elements",
+	"payload-deep":  "nested too deeply",
+	"keys-count":    "more than 64 keys",
 }
 
 func TestBombsAreRefusedUnderAMemoryLimit(t *testing.T) {
@@ -81,6 +97,7 @@ func TestBombChild(t *testing.T) {
 		t.Skip("child only")
 	}
 	name, path, _ := strings.Cut(spec, "=")
+	rootUID = uint32(os.Getuid()) // the files are ours: the count bound must be reached
 	lim := &syscall.Rlimit{Cur: bombAddrMiB << 20, Max: bombAddrMiB << 20}
 	// darwin does not enforce RLIMIT_AS (and may refuse to set it); there the
 	// GOMEMLIMIT and the allocation budget are the bound, on linux all three.
@@ -114,6 +131,9 @@ func TestBombChild(t *testing.T) {
 	}
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > bombBudget {
 		t.Fatalf("%s: the refusal allocated %d bytes, budget %d", name, grew, bombBudget)
+	}
+	if want := bombReason[name]; want == "" || !strings.Contains(err.Error(), want) {
+		t.Fatalf("%s: refused for the wrong reason: %v, want %q", name, err, want)
 	}
 	t.Logf("BOMB-REFUSED %s: %v", name, err)
 }

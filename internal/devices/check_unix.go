@@ -22,10 +22,15 @@ func openNoFollow(path string) (*os.File, error) {
 // getuid is the process's uid; a variable so a test can play another owner.
 var getuid = os.Getuid
 
+// rootUID is the only owner the keys file may have (6.3: owned by root, not
+// writable by the server's user); a variable so a test can play root.
+var rootUID uint32
+
 // judge decides on a file's mode and owner. A private file (a signing key) must
 // be the process's own with no group or other access. A public file (the keys
-// file, the root of trust) must be owned by root or by this process and not
-// writable by group or other. It returns the reason for a refusal.
+// file, the root of trust) must be owned by root and not writable by group or
+// other, so the server's user cannot add a key. It returns the reason for a
+// refusal.
 func judge(mode, uid uint32, private bool) string {
 	perm := mode & 0o777
 	if private {
@@ -40,8 +45,8 @@ func judge(mode, uid uint32, private bool) string {
 	if perm&0o022 != 0 {
 		return fmt.Sprintf("has mode %04o: writable by group or other", perm)
 	}
-	if uid != 0 && int(uid) != getuid() {
-		return fmt.Sprintf("is owned by uid %d, neither root nor this process (uid %d)", uid, getuid())
+	if uid != rootUID {
+		return fmt.Sprintf("is owned by uid %d, not by root: the server's user must not be able to write it", uid)
 	}
 	return ""
 }

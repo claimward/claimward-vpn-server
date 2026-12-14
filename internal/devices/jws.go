@@ -33,7 +33,7 @@ const maxJSONDepth = 8
 // exactly one of these is refused before decoding: encoding/json matches
 // member names to fields case-insensitively, which a strict format must not.
 var (
-	headerNames  = map[string]bool{"alg": true, "typ": true, "kid": true, "crit": true}
+	headerNames  = map[string]bool{"alg": true, "typ": true, "crit": true} // kid is refused (6.3)
 	payloadNames = map[string]bool{
 		"iss": true, "aud": true, "iat": true, "exp": true, "version": true, "devices": true, "revoked": true,
 		"key": true, "label": true, "protection": true, "subjects": true, "approved_at": true, "approved_by": true,
@@ -139,7 +139,6 @@ func decodeStrict(data []byte, names map[string]bool, v any) error {
 type header struct {
 	Alg  string          `json:"alg"`
 	Typ  string          `json:"typ"`
-	Kid  json.RawMessage `json:"kid"` // ignored: every key is tried
 	Crit json.RawMessage `json:"crit"`
 }
 
@@ -158,7 +157,7 @@ func ParsePayload(data []byte) (*List, error) {
 }
 
 // Verify parses the compact JWS in data (RFC 7515 section 7.1), checks the
-// signature against every key of keys (kid is ignored), then the payload, the
+// signature against every key of keys (kid is refused, as is every member but typ and alg), then the payload, the
 // audience, the validity window and the version floor of opts.
 //
 // Strictness: at most MaxFileSize bytes; three non-empty base64url segments
