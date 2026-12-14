@@ -276,7 +276,7 @@ memory.
    a channel the requester does not control (in person, a call to a known
    number). The device name is chosen by the requester and proves nothing;
    the subject is authenticated; the fingerprint is the identity.
-5. **Approval.** On the administrator's workstation, `claimward-devices add`
+5. **Approval.** On the administrator's workstation, `claimward-devices approve`
    takes the pending entry (fetched from the admin API) or the request file,
    shows the fingerprint again, appends the entry, increments `version`,
    signs. The administrator deploys the file to both servers.
@@ -372,7 +372,7 @@ File: a compact JWS, `typ` `claimward-devices+jwt`, `alg` `EdDSA`
   that time (loan machines, contractors).
 - `revoked` keeps tombstones so that a revoked machine gets
   `device_revoked`, is not re-listed as pending, and cannot be re-added by
-  mistake (`add` refuses a tombstoned fingerprint without `--reinstate`).
+  mistake (`approve` refuses a tombstoned fingerprint without `--reinstate`).
 - Verification keys: `DEVICE_LIST_KEYS_FILE`, one or more Ed25519 public
   keys. It is not secret but it is the root of trust: owned by root, not
   writable by the server's user, checked with the same ownership and mode
@@ -396,7 +396,7 @@ parser gets a fuzz target and a bomb test under a memory limit, as
   and a restart, and gains at most the remaining validity of an older list.
 - `exp` bounds that and bounds a server that stopped receiving updates.
   Recommended validity: **30 days**, re-signed by a scheduled
-  `claimward-devices resign` on the administrator's side. An expired or
+  `claimward-devices sign` on the administrator's side. An expired or
   missing list is **fail closed**: `503 device_list_unavailable` for new
   enrollments. The admin overview and the log warn from 7 days before
   expiry. Existing tunnels are not cut by expiry alone; they end with their
@@ -438,6 +438,8 @@ These rules are normative and override anything above that reads otherwise.
    longer approved for that subject, the entry's `exp` has passed, or the
    list is expired or absent. This is a map lookup. A peer's lease is capped
    at the entry's `exp`, as `api.go:107-108` does for the registered-key list.
+   In `required` mode a heartbeat for a peer with an empty `Machine` (enrolled
+   before approval was switched on) also gets `404 not_enrolled`.
    In `report` mode nothing is removed or refused.
 4. **Own sweep.** The sweep on an accepted list is the server's own, over
    **every** peer that has a `Machine` (not `Reconcile`, which only judges the
@@ -470,8 +472,10 @@ These rules are normative and override anything above that reads otherwise.
    an unattended key and is out of scope. One missed signature fails both
    servers closed: this is the accepted price of decision 3.
 10. **Request file** (section 5, step 2): JSON `{"v":1,"key":<jwk>,
-    "prot":"…","name":"…","os":"…"}` with a detached `sig` over the other
-    members' canonical form by the machine key. `revoke` accepts the short
+    "prot":"…","name":"…","os":"…","sig":"…"}`. `sig` is base64url (no
+    padding) of the 64-byte `r||s` ECDSA P-256/SHA-256 signature, by the
+    machine key, over the RFC 8785 (JCS) canonical form of the object
+    **without** the `sig` member. `revoke` accepts the short
     form (with or without dashes) or the 64-hex fingerprint.
 
 ## 7. Point 4 — life cycle
@@ -596,7 +600,8 @@ or a pending slot, and **before** allocation.
 | 403 | `device_revoked` | key tombstoned | tunnel down, no retry |
 | 403 | `device_not_for_identity` | entry bound to other subjects | tunnel down |
 | 403 | `device_protection_mismatch` | `prot` differs from the entry | tunnel down |
-| 429 | `too_many_pending` | pending store or per-machine cap full | back-off |
+| 429 | `too_many_pending` | pending store full | back-off |
+| 429 | `too_many_devices` | `MAX_PEERS_PER_MACHINE` reached (not transient) | tunnel down, no back-off |
 | 503 | `device_list_unavailable` | list missing, invalid or expired | retry, fail over to the other server |
 
 `device_proof_required` is `403`, not `401`, on purpose: current helpers
@@ -664,7 +669,7 @@ Client (`claimward/claimward-vpn-client`):
 Server (`claimward/claimward-vpn-server`):
 
 - **S1** `internal/devices`: list format, verification, bounds; fuzz and
-  bomb tests. `cmd/claimward-devices`: `add`, `revoke`, `resign`, `show`,
+  bomb tests. `cmd/claimward-devices`: `approve`, `revoke`, `sign`, `show`,
   `keygen`.
 - **S2** Settings, `unveil`, periodic reload, version floor, fail-closed
   status; OpenBSD test of 6.5.
