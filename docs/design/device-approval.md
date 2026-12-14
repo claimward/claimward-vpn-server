@@ -417,6 +417,63 @@ OpenBSD**: whether a file replaced by `rename(2)` is still readable through
 a file-level `unveil` is not established here. If it is not, the server
 unveils a dedicated directory instead and the deployment renames within it.
 
+### 6.6 Reload, ordering and heartbeat rules (added after review)
+
+These rules are normative and override anything above that reads otherwise.
+
+1. **Failed reload keeps the last good list.** A reload that finds the file
+   unreadable, truncated, badly signed, for another `aud`, below the floor or
+   below the held `version` is logged and **ignored**: the server keeps the
+   last accepted list until that list's own `exp`, and sweeps only when a list
+   is accepted. A deployment copies atomically (write a temporary name in the
+   same directory, then `rename(2)`).
+2. **Equal version.** A list is accepted if `(version, iat)` is greater than
+   or equal to the held pair in lexicographic order; a list with the same
+   `version` and a later `iat` is a renewal (`sign` without entry changes).
+   Two lists with the same `version` must carry the same entries; `sign`
+   refuses to keep a version when entries differ.
+3. **Heartbeat re-checks the machine.** The wire is unchanged (no proof), but
+   the server, on heartbeat, looks up `Peer.Machine` in the current list and
+   answers `404 not_enrolled` (and removes the peer) when the machine is no
+   longer approved for that subject, the entry's `exp` has passed, or the
+   list is expired or absent. This is a map lookup. A peer's lease is capped
+   at the entry's `exp`, as `api.go:107-108` does for the registered-key list.
+   In `report` mode nothing is removed or refused.
+4. **Own sweep.** The sweep on an accepted list is the server's own, over
+   **every** peer that has a `Machine` (not `Reconcile`, which only judges the
+   registered-key provider's peers). It removes nothing in `report` mode.
+   Peers enrolled before approval was switched on have no `Machine` and are
+   judged by the next heartbeat re-enrollment, not swept.
+5. **Enrollment race.** The list is read once per enrollment as an immutable
+   snapshot, and the device decision is re-checked against the *current*
+   snapshot **inside** the store lock, just before the peer is stored, as the
+   per-subject cap is. `MAX_PEERS_PER_MACHINE` is counted inside the lock too.
+6. **Version floor.** It is set to the new `version` on **every** deployment
+   that removes or narrows access (revocation, narrowed `subjects`, shorter
+   entry `exp`, changed `protection`); `sign` prints it and the entry-level
+   change that requires it. Order: copy the list first, then raise the floor
+   and restart (a floor above the file's version makes the server fail
+   closed). The OpenBSD parent removes the peers it added on restart, so a
+   floor raise ends the tunnels of that server; deploy to one server at a
+   time. If the floor is above the file's `version` the server starts and
+   answers `503 device_list_unavailable` for new enrollments.
+7. **Pending store.** Full means `429 too_many_pending`; the oldest entry
+   older than 1 hour is evicted first to make room. The per-machine cap
+   answers `429 too_many_devices`, which is not transient: the helper must
+   not back off on it as for `too_many_pending`.
+8. **`report` mode** with a missing or stale nonce does not answer `401`: it
+   verifies the proof without nonce enforcement, logs the outcome, and never
+   refuses. A client whose proof was refused in `required` mode with
+   `device_proof_required` re-reads discovery before giving up.
+9. **Signing is manual.** The administrator re-signs by hand (a reminder
+   from the server's log 7 days before expiry); a scheduled job would need
+   an unattended key and is out of scope. One missed signature fails both
+   servers closed: this is the accepted price of decision 3.
+10. **Request file** (section 5, step 2): JSON `{"v":1,"key":<jwk>,
+    "prot":"…","name":"…","os":"…"}` with a detached `sig` over the other
+    members' canonical form by the machine key. `revoke` accepts the short
+    form (with or without dashes) or the 64-hex fingerprint.
+
 ## 7. Point 4 — life cycle
 
 ### 7.1 Revocation latency
