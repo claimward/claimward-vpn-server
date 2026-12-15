@@ -18,6 +18,7 @@ import (
 	"github.com/claimward/claimward-vpn-server/internal/auth"
 	"github.com/claimward/claimward-vpn-server/internal/config"
 	"github.com/claimward/claimward-vpn-server/internal/devices"
+	"github.com/claimward/claimward-vpn-server/internal/store"
 )
 
 const (
@@ -79,9 +80,16 @@ func (m *machine) device(t testing.TB, prot string, subjects []string, exp int64
 type fakeList struct {
 	l  atomic.Pointer[devices.List]
 	st atomic.Int32
+	// calls counts Snapshot calls; hook, when set, runs first with the count.
+	calls atomic.Int32
+	hook  func(n int32)
 }
 
 func (f *fakeList) Snapshot() (*devices.List, devices.State) {
+	n := f.calls.Add(1)
+	if f.hook != nil {
+		f.hook(n)
+	}
 	st := devices.State(f.st.Load())
 	if st != devices.Current {
 		return nil, st
@@ -351,6 +359,11 @@ func TestDeviceReportModeNeverRefuses(t *testing.T) {
 	if e.s.store.Get(k3).Machine != "" {
 		t.Error("machine from garbage")
 	}
+	// Peers without a machine are not counted against any machine's cap
+	// (MaxPeersPerMachine is 2 here and two such peers are already stored).
+	if w := e.enroll(t, "bob", newKey(t), ""); w.Code != 200 {
+		t.Fatalf("a third peer without a proof: %d %s", w.Code, w.Body)
+	}
 	// Sweep and heartbeat remove nothing in report mode.
 	e.s.SweepDevices()
 	if e.s.store.Get(k2) == nil {
@@ -406,6 +419,85 @@ func TestDeviceSweepAndHeartbeat(t *testing.T) {
 	if w := call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: k2}); w.Code != 404 {
 		t.Fatalf("heartbeat on an expired list: %d", w.Code)
 	}
+}
+
+// noPanic fails the test, as an assertion, when f panics.
+func noPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked: %v", what, r)
+		}
+	}()
+	f()
+}
+
+// The list can change between the check and the Put: the in-lock decision is
+// taken again on the snapshot then in force (design 6.6.5).
+func TestDeviceRecheckUnderLockSeesARevocation(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	e.fl.calls.Store(0)
+	e.fl.hook = func(n int32) {
+		if n == 2 { // the second look is the one under the lock
+			e.fl.set(t, nil, m.fp(t))
+		}
+	}
+	k := newKey(t)
+	w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
+	if w.Code != 403 || errCode(t, w) != "device_revoked" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if e.s.store.Get(k) != nil {
+		t.Error("a peer was stored after the machine was revoked")
+	}
+}
+
+func TestDevicePeerOK(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	hexfp := m.fp(t).Hex()
+	now := time.Now()
+	for _, c := range []struct {
+		name    string
+		machine string
+		want    bool
+	}{
+		{"approved", hexfp, true},
+		{"empty", "", false},
+		{"unknown machine", newMachine(t).fp(t).Hex(), false},
+		{"a byte too many", hexfp + "00", false},
+		{"a byte missing", hexfp[:len(hexfp)-2], false},
+		{"not hex", hexfp[:len(hexfp)-1] + "z", false},
+	} {
+		noPanic(t, c.name, func() {
+			if ok, _ := e.s.peerDeviceOK(&store.Peer{Machine: c.machine, Subject: subAlice}, now); ok != c.want {
+				t.Errorf("%s: ok = %v", c.name, ok)
+			}
+		})
+	}
+}
+
+// Before UseDevices has run (the list's first reload can land first) nothing
+// may panic and nobody is removed.
+func TestDeviceCallsBeforeUseDevices(t *testing.T) {
+	s, _ := newServer(t)
+	s.cfg.DeviceApproval = config.DeviceApprovalRequired
+	noPanic(t, "SweepDevices", s.SweepDevices)
+	noPanic(t, "Pending", func() {
+		if s.Pending() != nil {
+			t.Error("a pending store before UseDevices")
+		}
+	})
+	noPanic(t, "peerDeviceOK", func() {
+		if ok, _ := s.peerDeviceOK(&store.Peer{Machine: strings.Repeat("ab", 32)}, time.Now()); ok {
+			t.Error("a peer was approved with no list")
+		}
+	})
 }
 
 func TestDeviceDiscoveryMember(t *testing.T) {
@@ -486,9 +578,11 @@ func TestNonce(t *testing.T) {
 	}
 	cur = now
 	for _, bad := range []string{"", "AAAA", n[:len(n)-1], n + "A", strings.ToUpper(n), strings.Repeat("A", 4096)} {
-		if bad != n && nm.Valid(bad) {
-			t.Errorf("%q accepted", bad)
-		}
+		noPanic(t, "Valid", func() {
+			if bad != n && nm.Valid(bad) {
+				t.Errorf("%q accepted", bad)
+			}
+		})
 	}
 	// Another server's nonce, and a nonce dated in the far future.
 	other := newNonceMint(func() time.Time { return cur })

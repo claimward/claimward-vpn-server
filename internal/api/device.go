@@ -100,6 +100,7 @@ type deviceCheck struct {
 	machine string // hex of fp; empty until a proof verified
 	prot    string
 	exp     int64 // the list entry's exp, 0 none
+	d       *deviceState
 }
 
 // checkDevice runs the checks of design 8.2 that need no lock: the proof, the
@@ -110,6 +111,7 @@ func (s *Server) checkDevice(r *http.Request, claims *auth.Claims, req *protocol
 	if d == nil {
 		return dc, errListDown
 	}
+	dc.d = d
 	hs := r.Header.Values(protocol.HeaderDeviceProof)
 	switch {
 	case len(hs) == 0:
@@ -187,8 +189,8 @@ func decide(list *devices.List, st devices.State, fp devices.Fingerprint, prot, 
 // Put must not be missed), then the per-machine cap. In report mode only the
 // cap is looked at, and only to be logged by the caller.
 func (s *Server) recheckDevice(mode config.DeviceApprovalMode, dc *deviceCheck, claims *auth.Claims, key string) *refusal {
-	d := s.dev.Load()
-	if dc.machine == "" || d == nil {
+	d := dc.d // set by checkDevice, which found the state in force
+	if dc.machine == "" {
 		return nil
 	}
 	if mode == config.DeviceApprovalRequired {
@@ -245,7 +247,7 @@ func (s *Server) logWouldRefuse(what string, ref *refusal, claims *auth.Claims, 
 // never calls it for a verdict.
 func (s *Server) peerDeviceOK(p *store.Peer, now time.Time) (ok bool, capExp int64) {
 	d := s.dev.Load()
-	if d == nil || p.Machine == "" {
+	if d == nil {
 		return false, 0
 	}
 	list, st := d.list.Snapshot()

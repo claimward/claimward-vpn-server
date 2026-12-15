@@ -54,9 +54,6 @@ func (m *nonceMint) New() string {
 // Valid is whether s is a nonce this server minted and that has not run out.
 // The comparison is constant time.
 func (m *nonceMint) Valid(s string) bool {
-	if len(s) != nonceEnc.EncodedLen(8+sha256.Size) {
-		return false
-	}
 	b, err := nonceEnc.DecodeString(s)
 	if err != nil || len(b) != 8+sha256.Size {
 		return false
