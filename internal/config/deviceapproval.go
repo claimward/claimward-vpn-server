@@ -111,20 +111,19 @@ func boundedInt(name string, def, max int) (int, error) {
 // checkOrigin accepts https://host or https://host:port and nothing else: it
 // is the htu a proof is bound to, and a path, query or user would never match.
 func checkOrigin(s string) error {
-	bad := fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port", s)
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return bad
+		return fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port", s)
 	}
 	// An empty query ("?"), an empty fragment ("#") and an empty port ("host:")
 	// leave no trace in the parsed fields above.
 	if u.ForceQuery || strings.HasSuffix(s, "#") || strings.HasSuffix(u.Host, ":") {
-		return bad
+		return fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port, with no empty query, fragment or port", s)
 	}
 	if p := u.Port(); p != "" {
 		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
-			return bad
+			return fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port, with a port from 1 to 65535", s)
 		}
 	}
 	return nil
