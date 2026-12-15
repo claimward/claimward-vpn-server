@@ -28,12 +28,13 @@ type nonceMint struct {
 
 var nonceEnc = base64.RawURLEncoding.Strict()
 
-func newNonceMint(now func() time.Time) (*nonceMint, error) {
+// newNonceMint draws the key from crypto/rand, which since Go 1.24 never
+// returns an error (it ends the process if the system source fails), so
+// there is none to handle here.
+func newNonceMint(now func() time.Time) *nonceMint {
 	m := &nonceMint{now: now}
-	if _, err := rand.Read(m.key[:]); err != nil {
-		return nil, err
-	}
-	return m, nil
+	rand.Read(m.key[:])
+	return m
 }
 
 func (m *nonceMint) mac(exp []byte) []byte {

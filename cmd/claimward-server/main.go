@@ -230,9 +230,7 @@ func run(log *slog.Logger, link *privsep.Client) error {
 		return err
 	}
 	if devs != nil {
-		if err := srv.UseDevices(devs); err != nil {
-			return err
-		}
+		srv.UseDevices(devs)
 	}
 
 	// gRPC RouteService: streams per-tenant route pushes to clients.

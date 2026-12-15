@@ -1,6 +1,8 @@
 package devices
 
 import (
+	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"strings"
 	"testing"
@@ -114,8 +116,57 @@ func TestPendingTextIsCleaned(t *testing.T) {
 	}
 }
 
+func TestPendingSizesAreClampedToOne(t *testing.T) {
+	for _, n := range []int{0, -7} {
+		p := NewPending(n, n)
+		if err := p.Record(tp0, PendingEntry{Fingerprint: fpN(1), Subject: "i#a"}); err != nil {
+			t.Fatalf("size %d: first entry refused: %v", n, err)
+		}
+		if err := p.Record(tp0, PendingEntry{Fingerprint: fpN(2), Subject: "i#b"}); !errors.Is(err, ErrPendingFull) {
+			t.Fatalf("size %d: second entry: %v, want ErrPendingFull", n, err)
+		}
+	}
+}
+
+func TestPendingListOrder(t *testing.T) {
+	p := NewPending(10, 10)
+	// Same first attempt: ordered by fingerprint; a later one comes last.
+	for _, c := range []struct {
+		fp byte
+		at time.Time
+	}{{3, tp0}, {1, tp0}, {2, tp0.Add(-time.Second)}, {0, tp0.Add(time.Second)}} {
+		if err := p.Record(c.at, PendingEntry{Fingerprint: fpN(c.fp), Subject: "i#a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []byte
+	for _, e := range p.List() {
+		got = append(got, e.Fingerprint[0])
+	}
+	if string(got) != string([]byte{2, 1, 3, 0}) {
+		t.Fatalf("order %v, want [2 1 3 0]", got)
+	}
+}
+
 func TestJWKFromPoint(t *testing.T) {
+	k, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, err := JWKFromPoint(k.PublicKey().Bytes()); err != nil || j.Kty != "EC" || j.Crv != "P-256" {
+		t.Fatalf("a real point: %+v %v", j, err)
+	}
+	// Only the prefix byte is wrong, or a byte is missing: refused.
+	pre := append([]byte(nil), k.PublicKey().Bytes()...)
+	pre[0] = 2
+	if _, err := JWKFromPoint(pre); err == nil {
+		t.Error("a point with the compressed prefix was accepted")
+	}
+	if _, err := JWKFromPoint(k.PublicKey().Bytes()[:64]); err == nil {
+		t.Error("a 64-byte point was accepted")
+	}
 	good := make([]byte, 65)
+	good[0] = 4
 	if _, err := JWKFromPoint(good); err == nil {
 		t.Error("an all-zero point is not on the curve")
 	}

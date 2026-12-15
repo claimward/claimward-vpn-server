@@ -125,9 +125,7 @@ func newDevEnv(t *testing.T, mode config.DeviceApprovalMode) *devEnv {
 	s.cfg.MaxDevicesPerSubject = 3
 	fl := &fakeList{}
 	fl.set(t, nil)
-	if err := s.UseDevices(fl); err != nil {
-		t.Fatal(err)
-	}
+	s.UseDevices(fl)
 	return &devEnv{s, s.Handler(), fl}
 }
 
@@ -473,10 +471,7 @@ func TestRequiredWithoutHolderFailsClosed(t *testing.T) {
 func TestNonce(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	cur := now
-	nm, err := newNonceMint(func() time.Time { return cur })
-	if err != nil {
-		t.Fatal(err)
-	}
+	nm := newNonceMint(func() time.Time { return cur })
 	n := nm.New()
 	if !nm.Valid(n) {
 		t.Fatal("fresh nonce refused")
@@ -496,7 +491,7 @@ func TestNonce(t *testing.T) {
 		}
 	}
 	// Another server's nonce, and a nonce dated in the far future.
-	other, _ := newNonceMint(func() time.Time { return cur })
+	other := newNonceMint(func() time.Time { return cur })
 	if nm.Valid(other.New()) {
 		t.Error("foreign nonce accepted")
 	}
@@ -538,9 +533,7 @@ func FuzzDeviceProofHeader(f *testing.F) {
 	s.cfg.DeviceApprovalOrigin = testOrigin
 	fl := &fakeList{}
 	fl.set(f, nil)
-	if err := s.UseDevices(fl); err != nil {
-		f.Fatal(err)
-	}
+	s.UseDevices(fl)
 	h := s.Handler()
 	f.Fuzz(func(t *testing.T, hdr string) {
 		if strings.ContainsAny(hdr, "\r\n\x00") {

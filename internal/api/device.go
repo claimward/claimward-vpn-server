@@ -44,19 +44,14 @@ type deviceState struct {
 // UseDevices turns the approved-machine list on for the modes that read it. The
 // mode itself is the DEVICE_APPROVAL setting; a mode other than off with no
 // list given fails closed (503 device_list_unavailable).
-func (s *Server) UseDevices(l DeviceList) error {
+func (s *Server) UseDevices(l DeviceList) {
 	now := time.Now
-	nm, err := newNonceMint(now)
-	if err != nil {
-		return err
-	}
 	s.dev.Store(&deviceState{
 		list:    l,
 		pending: devices.NewPending(s.cfg.DevicePendingMax, s.maxDevices()),
-		nonces:  nm,
+		nonces:  newNonceMint(now),
 		now:     now,
 	})
-	return nil
 }
 
 // Pending is the store of approval requests (for the admin API, S4); nil when
