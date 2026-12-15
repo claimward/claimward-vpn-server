@@ -555,7 +555,10 @@ func TestDeviceNonceBootstrap(t *testing.T) {
 	}
 	// Garbage stays a 403: only a readable claims object without a nonce is the bootstrap.
 	e := newDevEnv(t, config.DeviceApprovalRequired)
-	for _, junk := range []string{"a.!!.c", "a.e30.c.d", "a." + "bm90anNvbg" + ".c"} {
+	// A claims segment that is a complete JSON object followed by a bad
+	// character decodes to its prefix with an error: it must not read as nonceless.
+	badTail := base64.RawURLEncoding.EncodeToString([]byte(`{"a":123}`)) + "!"
+	for _, junk := range []string{"a.!!.c", "a.e30.c.d", "a." + "bm90anNvbg" + ".c", "a." + badTail + ".c"} {
 		if w := e.enroll(t, "alice", newKey(t), junk); w.Code != 403 {
 			t.Errorf("%q: %d", junk, w.Code)
 		}
