@@ -424,7 +424,7 @@ Clients need claimward-vpn-client v0.9.0 or later.
 | `DEVICE_APPROVAL` | | `off` | `off`, `report` or `required`; anything else stops the start. `off` ignores the `Claimward-Device-Proof` header and reads no other `DEVICE_*` setting; `report` verifies proofs, logs and records pending requests, refuses nobody; `required` enforces the signed device list. See *Device approval* below |
 | `DEVICE_APPROVAL_ORIGIN` | with approval on | — | this server's own public origin, `https://host` or `https://host:port` (https only; no path, query, fragment or user). A proof is bound to it, so each server has its own value |
 | `DEVICE_LIST_FILE` | with approval on | — | the signed device list (a file produced by `claimward-devices`) |
-| `DEVICE_LIST_KEYS_FILE` | with approval on | — | the administrator's public keys, one `ed25519:<key>` per line; the root of trust (owned by root or by the server's user, not writable by group or others) |
+| `DEVICE_LIST_KEYS_FILE` | with approval on | — | the administrator's public keys, one `ed25519:<key>` per line; the root of trust (it must be **owned by root**, so the server's user cannot write it, and not writable by group or others; any other owner is refused and the list never becomes current) |
 | `DEVICE_LIST_AUDIENCE` | with approval on | — | the deployment name the list was signed for; identical on both servers and in `claimward-devices --audience` |
 | `DEVICE_LIST_MIN_VERSION` | | `0` | version floor: a list below it is refused (a whole number, 0 to 2^53-1) |
 | `DEVICE_LIST_REFRESH` | | `60s` | how often the list and the keys file are re-read, from `1s` to `60s`; it bounds the revocation latency |
@@ -449,15 +449,27 @@ list **offline**, with an Ed25519 key that never touches a server, and copies th
 same file to each server. A server holds no signing key, so a compromised server
 cannot approve anything, and servers that share nothing but that file still
 agree. Design and threat model: [`docs/design/device-approval.md`](docs/design/device-approval.md);
-the administrator guide is on the [documentation site](https://claimward.github.io/docs/).
+an administrator guide for the documentation site
+([claimward/docs#57](https://github.com/claimward/docs/pull/57)) is in review and
+will be published there.
+
+> **Client prerequisite.** Enforcement needs a client that sends the proof and
+> exports an approval request. No released claimward-vpn-client does yet (v0.13.0
+> carries only the proof library and the key interface). Until one ships, keep
+> `DEVICE_APPROVAL=off`: in `required` mode every user would get
+> `403 device_proof_required`, and in `report` mode no fingerprint is recorded
+> to approve.
 
 ### Modes
 
 | `DEVICE_APPROVAL` | Behaviour |
 |---|---|
 | `off` (default) | Nothing changes. The proof header is ignored and no `DEVICE_*` setting is read. |
-| `report` | Proofs are verified. A machine that would be refused is logged (`device approval (report): would refuse`, with the code, the e-mail and the machine fingerprint) and recorded as pending; **nobody is refused**. Use it to learn which machines are in use before enforcing. |
-| `required` | Enroll and heartbeat need an approved machine key; every refusal below applies. The discovery document carries `device_approval`. |
+| `report` | Proofs are verified. A machine that would be refused is logged (`device approval (report): would refuse`, with the code, the e-mail and the machine fingerprint); **nobody is refused**. Only machines that are unknown, whose entry expired, or that meet no list are also recorded as pending; the other refusals (revoked, wrong identity, protection mismatch, no proof, no nonce) are logged only. Use it to learn which machines are in use before enforcing. |
+| `required` | Enroll and heartbeat need an approved machine key; every refusal below applies. |
+
+The discovery document carries `device_approval` (with the mode) in `report` and
+in `required`, so that clients send proofs only to servers that ask for them.
 
 ### Roll-out: off, report, required
 
@@ -465,7 +477,7 @@ the administrator guide is on the [documentation site](https://claimward.github.
    this repository: `go build ./cmd/claimward-devices`), create the signing key
    and the first list (next section), and copy the list and the keys file to
    **each** server.
-2. Set `DEVICE_APPROVAL=report` with the five settings it needs, restart, and
+2. Set `DEVICE_APPROVAL=report` with the four settings it also needs (origin, list file, keys file, audience), restart, and
    check the log for `device approval` (`state=current`) and for
    `would refuse` lines. Old clients (no proof) are logged and keep working.
 3. Approve the machines you recognise, re-sign, copy. Repeat until `report`
@@ -481,20 +493,24 @@ re-enroll with a proof.
 
 Run it on the administrator's workstation, not on a server. Persistent flags:
 `--list <file>` (the signed list, the working state), `--signing-key <file>`,
-`--audience <name>` (the deployment's `DEVICE_LIST_AUDIENCE`) and, for `show`
-only, `--keys <file>` to verify with the public keys instead of the signing key.
+`--audience <name>` (the deployment's `DEVICE_LIST_AUDIENCE`) and `--keys <file>`
+to verify the held list with a keys file instead of the signing key's own public
+key. `show` needs `--list` and `--audience`; after a signing-key change, `approve`,
+`revoke` and `sign` need `--keys` too (a root-owned file holding the old and the
+new key), or the held list does not verify.
 The list is replaced atomically (temp file and rename) under a lock, and a new
 list must verify and be newer than the held one.
 
 | Command | What it does |
 |---|---|
 | `keygen --out <file>` | Creates the Ed25519 signing key (mode 0600, never overwrites) and prints the `ed25519:…` line for the servers' keys file. Keep the private key offline. |
-| `approve` | Adds a machine, bumps `version`, signs. Give exactly one of `--request <file>` (the approval request exported by the client) or `--key <file>` (a JWK), and exactly one of `--subject <issuer#sub>` (repeatable) or `--any-user`. Prints the fingerprint for you to compare, and `--fingerprint` makes the command fail if the key is not the one you expected. Other flags: `--label`, `--protection secure-enclave\|tpm\|software`, `--exp <RFC 3339>` (the entry stops being approved then), `--approved-by`, `--validity` (default 30 days), `--replace` (change an approved entry), `--reinstate` (allow a revoked key back), `--new` (create the list; the file must not exist). |
-| `revoke <fingerprint> --reason <text>` | Moves the machine to the revoked list (short form `CW-K7QF2-9XM4T-B3HLA-ZP6RD`, with or without dashes, or 64 hex characters). |
+| `approve` | Adds a machine, bumps `version`, signs. Give exactly one of `--request <file>` (the approval request exported by the client) or `--key <file>` (a JWK), and exactly one of `--subject <issuer#sub>` (repeatable) or `--any-user`. Prints the fingerprint for you to compare, and `--fingerprint` makes the command fail if the key is not the one you expected. Other flags: `--label`, `--protection secure-enclave\|tpm\|software` (required with `--key`, which carries none), `--exp <RFC 3339>` (the entry stops being approved then), `--approved-by`, `--validity` (default 30 days; `revoke` takes it too), `--replace` (change an approved entry), `--reinstate` (allow a revoked key back), `--new` (create the list; the file must not exist). |
+| `revoke <fingerprint> --reason <text>` | Moves the machine to the revoked list (short form `CW-K7QF2-5XM4T-B3HLA-ZP6RD`, base32 letters A-Z and digits 2-7, with or without dashes but keeping the `CW` prefix, or 64 hex characters). |
 | `sign` | Renews the list: same version and entries, later `iat` and `exp` (`--validity`, default 30 days). |
 | `show` | Verifies the signature and prints version, validity, every device with its fingerprint, subjects and expiry, and every revoked key. |
 
-A subject is the server's `issuer#sub` (see *Tenants*).
+A subject is the server's `issuer#sub` (see *Identity providers*); the log line
+does not carry it, so ask the user or read it from the identity provider.
 `approve` never defaults it: `--subject` binds the machine to that identity (any
 other gets `device_not_for_identity`), `--any-user` is for shared machines.
 The request file carries no subject, and the server has no admin endpoint to
@@ -505,7 +521,7 @@ requester does not control, before approving.
 ```sh
 claimward-devices keygen --out ~/admin-signing.key         # once; copy the printed line to DEVICE_LIST_KEYS_FILE
 claimward-devices --list devices.jwt --signing-key ~/admin-signing.key --audience vpn.example.org \
-  approve --new --request laptop-214.json --subject 'https://idp.example.org#3f1c…'
+  approve --new --request laptop-214.json --subject 'https://idp.example.org#3f1c9a'
 claimward-devices --list devices.jwt --signing-key ~/admin-signing.key --audience vpn.example.org show
 # then copy devices.jwt to DEVICE_LIST_FILE on BOTH servers (copy under a temporary name, then rename)
 ```
@@ -534,10 +550,15 @@ claimward-devices --list devices.jwt --signing-key ~/admin-signing.key --audienc
   tunnels.
 - **Signing key rotation.** The keys file may hold several keys (one per line,
   `#` comments allowed) and is re-read at each refresh. Routine: add the new key
-  on both servers, sign with it, copy, then remove the old one. Compromise:
-  remove the key from both keys files first; within one refresh each server
-  drops the list that key signed (fail closed), then sign a new list with
-  another key.
+  on both servers, then sign with it (`sign --signing-key new.key --keys <a
+  root-owned file holding both keys>`), copy, then remove the old one.
+  Compromise: an **empty** keys file is ignored (the servers keep the previous
+  keys, and log the error), so never just delete the stolen key. Write a keys file
+  that holds the new key and **not** the stolen one on both servers, and copy the
+  list signed by the new key at the same moment (sign with `--keys` naming a local
+  root-owned file with both keys, so the held list still verifies). One reload
+  then swaps both. Until the new list arrives, the servers are fail closed
+  (below): every tunnel drops at its next heartbeat, so prepare the files first.
 - **A machine key never rotates**: a new key is a new fingerprint and needs a new
   approval; a reinstalled machine is a new machine.
 
@@ -545,11 +566,14 @@ claimward-devices --list devices.jwt --signing-key ~/admin-signing.key --audienc
 
 With `required`, a missing, expired, unverifiable or below-floor list answers
 `503 device_list_unavailable` to new enrollments (the clients may fail over to
-the other server), and heartbeats of peers answer `404 not_enrolled` while the
-list is not current. The server still starts without a list. A bad setting
+the other server), and **every live tunnel is cut**: at its next heartbeat each
+peer answers `404 not_enrolled` and is removed, the route stream ends, and it
+cannot enroll again until a current list arrives. The server still starts without
+a list. A bad setting
 (unknown mode, a missing required setting, an `http` origin, a refresh outside
 `1s` to `60s`) stops the start. One forgotten signature therefore takes **both**
-servers down for new enrollments at once: put the renewal in a calendar.
+servers down for **every user** at once, existing tunnels included, and the same
+happens with a floor above the file's version: put the renewal in a calendar.
 
 ### Errors
 
