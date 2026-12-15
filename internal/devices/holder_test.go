@@ -449,6 +449,121 @@ func TestHolderRunReloadsEveryPeriod(t *testing.T) {
 	<-done
 }
 
+// After a key is added, a list signed by the added key is accepted: the new set
+// replaces the old one, it is not judged "the same".
+func TestHolderListSignedByAnAddedKeyIsAccepted(t *testing.T) {
+	r := newRig(t, 0)
+	r.put(t, payload(2, t0, 30))
+	r.h.Reload()
+	extra, extraPriv := admin(t)
+	r.disk.keys = []byte(FormatPublicKey(r.pub) + "\n" + FormatPublicKey(extra) + "\n")
+	r.h.Reload()
+	b, err := Sign(payload(3, t0, 30), extraPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.disk.list = b
+	if acc, _ := r.h.Reload(); !acc {
+		t.Errorf("a list signed by the added key was refused:\n%s", r.log)
+	}
+	if v, st := r.version(t); v != 3 || st != Current {
+		t.Errorf("held version %d state %v, want 3 current", v, st)
+	}
+}
+
+// A key change asks whether a key still stands behind the held list, not whether
+// the list is still valid: an expired list stays held, and with it the
+// (version, iat) that a lower list must not undo.
+func TestHolderExpiredListSurvivesAKeyChange(t *testing.T) {
+	r := newRig(t, 0)
+	p := payload(5, t0, 30)
+	r.put(t, p)
+	r.h.Reload()
+	r.now = time.Unix(p.Exp, 0)
+	extra, _ := admin(t)
+	r.disk.keys = []byte(FormatPublicKey(r.pub) + "\n" + FormatPublicKey(extra) + "\n")
+	r.put(t, payload(4, r.now, 30))
+	acc, dropped := r.h.Reload()
+	if dropped {
+		t.Errorf("a key change dropped the expired list:\n%s", r.log)
+	}
+	if acc {
+		t.Error("a list of version 4 replaced the remembered version 5")
+	}
+	if _, st := r.h.Snapshot(); st != Expired {
+		t.Errorf("state = %v, want expired", st)
+	}
+	if !strings.Contains(r.log.String(), "device list is older than the held one (version, iat); keeping the held list") {
+		t.Errorf("log lacks the older-list line:\n%s", r.log)
+	}
+}
+
+// A clock stepped back more than MaxClockSkew makes the held list's iat look
+// future-dated. That says nothing about the keys, so a key change keeps the list.
+func TestHolderClockStepBackDoesNotDropTheListOnAKeyChange(t *testing.T) {
+	r := newRig(t, 0)
+	r.put(t, payload(2, t0, 30))
+	r.h.Reload()
+	r.now = t0.Add(-5 * time.Minute)
+	extra, _ := admin(t)
+	r.disk.keys = []byte(FormatPublicKey(r.pub) + "\n" + FormatPublicKey(extra) + "\n")
+	if _, dropped := r.h.Reload(); dropped {
+		t.Errorf("a key change with the clock stepped back dropped the list:\n%s", r.log)
+	}
+	if v, st := r.version(t); v != 2 || st != Current {
+		t.Errorf("held version %d state %v, want 2 current", v, st)
+	}
+	if !strings.Contains(r.log.String(), "the held device list could not be re-verified after a keys change: keeping it") {
+		t.Errorf("log lacks the re-verification line:\n%s", r.log)
+	}
+}
+
+// The expiry warning is once per accepted list: a second list accepted near its
+// exp warns again.
+func TestHolderExpiryWarningRearmsOnAccept(t *testing.T) {
+	const warn = "the device list expires soon: re-sign it (claimward-devices sign)"
+	r := newRig(t, 0)
+	p := payload(1, t0, 30)
+	r.put(t, p)
+	r.h.Reload()
+	r.now = time.Unix(p.Exp, 0).Add(-6 * 24 * time.Hour)
+	r.h.Reload()
+	r.put(t, payload(2, r.now, 3))
+	if acc, _ := r.h.Reload(); !acc {
+		t.Fatalf("second list refused:\n%s", r.log)
+	}
+	if n := strings.Count(r.log.String(), warn); n != 2 {
+		t.Errorf("expiry warning logged %d times over two accepted lists, want 2:\n%s", n, r.log)
+	}
+}
+
+// An expired list is reported once, not at every refresh; a renewal that later
+// expires again is reported again.
+func TestHolderExpiryIsLoggedOnce(t *testing.T) {
+	const gone = "the device list has expired: new enrollments are refused until it is re-signed"
+	r := newRig(t, 0)
+	p := payload(1, t0, 30)
+	r.put(t, p)
+	r.h.Reload()
+	r.now = time.Unix(p.Exp, 0)
+	r.h.Reload()
+	r.h.Reload()
+	r.h.Reload()
+	if n := strings.Count(r.log.String(), gone); n != 1 {
+		t.Errorf("expiry logged %d times over three reloads, want once:\n%s", n, r.log)
+	}
+	p2 := payload(2, r.now, 1)
+	r.put(t, p2)
+	if acc, _ := r.h.Reload(); !acc {
+		t.Fatalf("renewal refused:\n%s", r.log)
+	}
+	r.now = time.Unix(p2.Exp, 0)
+	r.h.Reload()
+	if n := strings.Count(r.log.String(), gone); n != 2 {
+		t.Errorf("expiry logged %d times over two expiries, want 2:\n%s", n, r.log)
+	}
+}
+
 func TestNewHolderRefusals(t *testing.T) {
 	ok := HolderConfig{ListPath: "/l", KeysPath: "/k", Audience: aud, Refresh: time.Second}
 	for _, tc := range []struct {

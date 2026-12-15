@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/claimward/claimward-vpn-server/internal/devices"
@@ -29,7 +30,7 @@ const (
 	defaultMaxPeersPerMachine = 5
 
 	minDeviceListRefresh = time.Second
-	maxDeviceListRefresh = 24 * time.Hour
+	maxDeviceListRefresh = 60 * time.Second // design 7.1: revocation latency is bounded by it
 	maxDevicePendingMax  = 100000
 	maxPeersPerMachine   = 1000
 )
@@ -110,10 +111,22 @@ func boundedInt(name string, def, max int) (int, error) {
 // checkOrigin accepts https://host or https://host:port and nothing else: it
 // is the htu a proof is bound to, and a path, query or user would never match.
 func checkOrigin(s string) error {
+	bad := fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port", s)
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port", s)
+		(u.Path != "" && u.Path != "/") || u.Opaque != "" {
+		return bad
+	}
+	// Any query or fragment, even an empty one ("?", "#"), is refused: an
+	// empty one leaves no trace in the parsed fields. An empty port ("host:")
+	// parses as no port at all.
+	if strings.ContainsAny(s, "?#") || strings.HasSuffix(u.Host, ":") {
+		return bad
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return bad
+		}
 	}
 	return nil
 }

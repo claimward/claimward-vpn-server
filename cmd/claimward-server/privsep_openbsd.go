@@ -138,11 +138,22 @@ func runParent(log *slog.Logger, g config.Gateway) error {
 // lockdown unveils the files that remain and pledges. ⛔ Any failure stops the
 // server: a process that could not restrict itself serves nobody.
 func lockdown(cfg *config.Config, log *slog.Logger) error {
+	optional := map[string]bool{}
+	for _, p := range deviceFiles(cfg) {
+		optional[p] = true
+	}
 	for _, p := range unveiled(cfg) {
 		if p == "" {
 			continue
 		}
 		if err := unix.Unveil(p, "r"); err != nil {
+			if optional[p] && errors.Is(err, unix.ENOENT) {
+				// Design 6.6.6: no list yet is a 503, not a failed start. The
+				// path stays invisible to this process, so a list created
+				// later is not read until the server restarts.
+				log.Warn("device approval file is not there to unveil; it will not be read until a restart", "path", p)
+				continue
+			}
 			return fmt.Errorf("unveil %s: %w", p, err)
 		}
 	}

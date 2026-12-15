@@ -70,7 +70,8 @@ type Holder struct {
 	// lastKeysErr, lastListErr and lastWarn make the log say a problem once, not
 	// every refresh period.
 	lastKeysErr, lastListErr string
-	warned                   bool
+	// warned and expiredLogged: the expiry messages, once per accepted list.
+	warned, expiredLogged bool
 
 	mu   sync.RWMutex
 	list *List
@@ -150,8 +151,14 @@ func (h *Holder) reloadKeys() (dropped bool) {
 		return false
 	}
 	// AllowExpired: an expired list is judged by its exp, not dropped here; what
-	// this asks is only whether a key still stands behind it.
+	// this asks is only whether a key still stands behind it. Only that answer
+	// drops the list: any other refusal (a clock stepped back, say) is about
+	// the clock or the settings, not the keys, and the list is kept.
 	if _, err := Verify(h.raw, keys, h.opts(true)); err != nil {
+		if !errors.Is(err, ErrSignature) {
+			h.cfg.Log.Error("the held device list could not be re-verified after a keys change: keeping it", "err", err)
+			return false
+		}
 		h.mu.Lock()
 		h.list = nil
 		h.mu.Unlock()
@@ -201,13 +208,14 @@ func (h *Holder) reloadList() bool {
 	h.mu.Unlock()
 	h.raw = data
 	h.warned = false
+	h.expiredLogged = false
 	h.cfg.Log.Info("device list accepted", "version", cand.Version, "iat", cand.Iat, "exp", cand.Exp,
 		"devices", len(cand.Devices), "revoked", len(cand.Revoked))
 	return true
 }
 
-// warnExpiry logs once per accepted list when exp is near, and at every reload
-// once the list has expired.
+// warnExpiry logs once per accepted list when exp is near, and once more when
+// it has expired.
 func (h *Holder) warnExpiry() {
 	h.mu.RLock()
 	l := h.list
@@ -218,6 +226,10 @@ func (h *Holder) warnExpiry() {
 	now := h.cfg.Now()
 	switch {
 	case l.Expired(now.Unix()):
+		if h.expiredLogged {
+			return
+		}
+		h.expiredLogged = true
 		h.cfg.Log.Error("the device list has expired: new enrollments are refused until it is re-signed",
 			"version", l.Version, "exp", l.Exp)
 	case !h.warned && time.Unix(l.Exp, 0).Sub(now) < ExpiryWarning:

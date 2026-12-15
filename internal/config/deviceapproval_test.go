@@ -82,6 +82,33 @@ func TestDeviceApprovalValues(t *testing.T) {
 	}
 }
 
+// The edges of the accepted ranges: refresh from 1s to 60s (design 7.1 bounds
+// the revocation latency by it), ports 1 to 65535, an optional trailing slash.
+func TestDeviceApprovalEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, val string
+		refresh        time.Duration
+	}{
+		{"refresh 1s", "DEVICE_LIST_REFRESH", "1s", time.Second},
+		{"refresh 60s", "DEVICE_LIST_REFRESH", "60s", 60 * time.Second},
+		{"origin port 1", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org:1", 60 * time.Second},
+		{"origin port 65535", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org:65535", 60 * time.Second},
+		{"origin with slash", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org/", 60 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			approvalEnv(t, "required")
+			t.Setenv(tc.key, tc.val)
+			c, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.DeviceListRefresh != tc.refresh {
+				t.Errorf("refresh = %v, want %v", c.DeviceListRefresh, tc.refresh)
+			}
+		})
+	}
+}
+
 func TestDeviceApprovalRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name, key, val, want string
@@ -95,6 +122,18 @@ func TestDeviceApprovalRefusals(t *testing.T) {
 		{"http origin", "DEVICE_APPROVAL_ORIGIN", "http://vpn.example.org", "want https://host or https://host:port"},
 		{"origin with path", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org/enroll", "want https://host or https://host:port"},
 		{"origin with user", "DEVICE_APPROVAL_ORIGIN", "https://a@vpn.example.org", "want https://host or https://host:port"},
+		{"origin with query", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org?a=b", "want https://host or https://host:port"},
+		{"origin with fragment", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org#f", "want https://host or https://host:port"},
+		{"origin opaque", "DEVICE_APPROVAL_ORIGIN", "https:vpn.example.org", "want https://host or https://host:port"},
+		{"origin without host", "DEVICE_APPROVAL_ORIGIN", "https://", "want https://host or https://host:port"},
+		{"origin with empty port", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org:", "want https://host or https://host:port"},
+		{"origin with port 0", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org:0", "want https://host or https://host:port"},
+		{"origin with port 99999", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org:99999", "want https://host or https://host:port"},
+		{"origin with port 65536", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org:65536", "want https://host or https://host:port"},
+		{"origin with empty query", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org?", "want https://host or https://host:port"},
+		{"origin with empty fragment", "DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org#", "want https://host or https://host:port"},
+		{"refresh just above 60s", "DEVICE_LIST_REFRESH", "60001ms", "DEVICE_LIST_REFRESH"},
+		{"refresh just below 1s", "DEVICE_LIST_REFRESH", "999ms", "DEVICE_LIST_REFRESH"},
 		{"floor not a number", "DEVICE_LIST_MIN_VERSION", "x", "DEVICE_LIST_MIN_VERSION"},
 		{"floor negative", "DEVICE_LIST_MIN_VERSION", "-1", "DEVICE_LIST_MIN_VERSION"},
 		{"floor above 2^53-1", "DEVICE_LIST_MIN_VERSION", "9007199254740992", "DEVICE_LIST_MIN_VERSION"},

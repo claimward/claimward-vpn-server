@@ -12,11 +12,17 @@ import (
 // has locked itself down. The device list and its keys file are there only
 // when approval is on: with DEVICE_APPROVAL=off the set is what it always was.
 func unveiled(cfg *config.Config) []string {
-	files := []string{cfg.TLSCert, cfg.TLSKey, cfg.TenantsFile}
-	if cfg.DeviceApproval != config.DeviceApprovalOff {
-		files = append(files, cfg.DeviceListFile, cfg.DeviceListKeysFile)
+	return append([]string{cfg.TLSCert, cfg.TLSKey, cfg.TenantsFile}, deviceFiles(cfg)...)
+}
+
+// deviceFiles is the device list and its keys file, or nothing with approval
+// off. They may be missing at start (design 6.6.6: the server starts and
+// answers 503), so an unveil that finds no path for them is not fatal.
+func deviceFiles(cfg *config.Config) []string {
+	if cfg.DeviceApproval == config.DeviceApprovalOff {
+		return nil
 	}
-	return files
+	return []string{cfg.DeviceListFile, cfg.DeviceListKeysFile}
 }
 
 // newHolder is a seam for tests.
