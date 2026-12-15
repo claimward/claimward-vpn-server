@@ -288,6 +288,7 @@ jobs:
       - run: CGO_ENABLED=0 GOOS=openbsd GOARCH=${{ matrix.goarch }} go build -o claimward-server ./cmd/claimward-server
       - run: CGO_ENABLED=0 GOOS=openbsd GOARCH=${{ matrix.goarch }} go test -c -o rcproof.test ./deploy/openbsd/rcproof
       - run: CGO_ENABLED=0 GOOS=openbsd GOARCH=${{ matrix.goarch }} go test -c -o privsep.test ./internal/privsep
+      - run: CGO_ENABLED=0 GOOS=openbsd GOARCH=${{ matrix.goarch }} go test -c -o server.test ./cmd/claimward-server
       - uses: vmactions/openbsd-vm@v1
         with:
           release: ${{ matrix.release }}
@@ -296,6 +297,9 @@ jobs:
             set -e
             uname -a
             id -u
+            # Device approval (design 6.5): a file replaced by rename(2) stays
+            # readable through a file-level unveil.
+            ./server.test -test.v -test.count=1 -test.run 'TestUnveiledFileSurvivesRename'
             # The parent/child protocol on this kernel: the refusals, the
             # socketpair to a real child process.
             ./privsep.test -test.v -test.count=1

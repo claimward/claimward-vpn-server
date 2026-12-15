@@ -640,7 +640,7 @@ can enroll.
 | `DEVICE_LIST_KEYS_FILE` | — | Verification keys. Required unless `off`. |
 | `DEVICE_LIST_AUDIENCE` | — | Expected `aud`. Required unless `off`. |
 | `DEVICE_LIST_MIN_VERSION` | `0` | Version floor. |
-| `DEVICE_LIST_REFRESH` | `60s` | Re-read interval. |
+| `DEVICE_LIST_REFRESH` | `60s` | Re-read interval, `1s` to `60s` (it bounds the revocation latency of 7.1). |
 | `DEVICE_PENDING_MAX` | `256` | Pending requests kept. |
 | `MAX_PEERS_PER_MACHINE` | `5` | Peers per machine key. |
 

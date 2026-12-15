@@ -223,6 +223,11 @@ func run(log *slog.Logger, link *privsep.Client) error {
 		log.Info("go-authn WireGuard registry", "provider", gp.ID, "issuer", gp.OIDCIssuer, "gateway_client", gp.GatewayClientID, "interval", cfg.PeerListInterval)
 	}
 
+	// The device list (S2): loaded and refreshed, enforced by nobody yet.
+	if _, err := startDeviceList(ctx, cfg, log); err != nil {
+		return err
+	}
+
 	// gRPC RouteService: streams per-tenant route pushes to clients.
 	grpcLn, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
