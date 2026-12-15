@@ -82,6 +82,18 @@ type Config struct {
 	// MaxDevicesPerSubject caps the devices one identity may have enrolled.
 	MaxDevicesPerSubject int
 
+	// Device approval (docs/design/device-approval.md 8.1). With the mode off,
+	// the default, nothing below is read and the server behaves as before.
+	DeviceApproval       DeviceApprovalMode
+	DeviceApprovalOrigin string // https://host[:port], the htu of a proof
+	DeviceListFile       string // the signed list
+	DeviceListKeysFile   string // the administrator's verification keys
+	DeviceListAudience   string // the aud the list must carry
+	DeviceListMinVersion uint64 // version floor, a start-time setting (6.4)
+	DeviceListRefresh    time.Duration
+	DevicePendingMax     int // pending requests kept
+	MaxPeersPerMachine   int // peers per machine key
+
 	// ServerName (SERVER_NAME) is the display name published in the public
 	// discovery document; empty means none is published.
 	ServerName string
@@ -226,6 +238,10 @@ func Load() (*Config, error) {
 
 	if c.MaxDevicesPerSubject <= 0 {
 		return nil, fmt.Errorf("MAX_DEVICES_PER_SUBJECT must be positive")
+	}
+
+	if err := loadDeviceApproval(c); err != nil {
+		return nil, err
 	}
 
 	var missing []string

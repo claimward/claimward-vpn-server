@@ -138,7 +138,7 @@ func runParent(log *slog.Logger, g config.Gateway) error {
 // lockdown unveils the files that remain and pledges. ⛔ Any failure stops the
 // server: a process that could not restrict itself serves nobody.
 func lockdown(cfg *config.Config, log *slog.Logger) error {
-	for _, p := range []string{cfg.TLSCert, cfg.TLSKey, cfg.TenantsFile} {
+	for _, p := range unveiled(cfg) {
 		if p == "" {
 			continue
 		}
