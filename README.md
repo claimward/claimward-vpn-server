@@ -420,8 +420,15 @@ Clients need claimward-vpn-client v0.9.0 or later.
 | `LEASE_TTL` | | `24h` | lease duration without heartbeat |
 | `TUNNEL_MTU` | | derived | MTU of the gateway's WireGuard interface, set by the server at start and advertised to clients as `mtu` in the enroll response. Unset: the uplink's MTU minus 80, capped at 1420 and floored at 1280 (1420 when the uplink cannot be read). Set: a whole number from 1280 to 9000, anything else stops the start. Clients lower it further to fit their own path. The same table `inet claimward` also clamps the MSS of every TCP SYN crossing the interface (forward both ways, and input for the gateway host itself) to this MTU minus 40 (IPv4) or 60 (IPv6), so a connection never announces a segment the tunnel cannot carry. Needs `CAP_NET_ADMIN` (the gateway already holds it); not applied under `WG_DRYRUN` |
 | `MAX_DEVICES_PER_SUBJECT` | | `5` | most devices one account may have enrolled at once (a further new key gets 429 `too_many_devices`) |
-| `MAX_PEERS_PER_MACHINE` | | `5` | with device approval on: most peers one machine key may hold at once (a further one gets 429 `too_many_devices`) |
-| `DEVICE_APPROVAL` | | `off` | `off` ignores the `Claimward-Device-Proof` header (today's behaviour); `report` verifies proofs, logs and records pending requests, refuses nobody; `required` enforces the signed device list: enroll and heartbeat need an approved machine key, refusals are `403 device_proof_required`, `invalid_device_proof`, `device_not_approved`, `device_revoked`, `device_not_for_identity`, `device_protection_mismatch`, `429 too_many_devices`, `429 too_many_pending`, `401 use_device_nonce` (header `Claimward-Device-Nonce`, valid 120 s), `503 device_list_unavailable`. A peer whose machine stops being approved is removed at its heartbeat, at the sweep on list reload, and loses its gRPC route stream (`PermissionDenied`). The discovery document then carries `device_approval`. Needs `DEVICE_APPROVAL_ORIGIN`, `DEVICE_LIST_FILE`, `DEVICE_LIST_KEYS_FILE`, `DEVICE_LIST_AUDIENCE`; optional `DEVICE_LIST_MIN_VERSION`, `DEVICE_LIST_REFRESH`, `DEVICE_PENDING_MAX`. Design: `docs/design/device-approval.md` |
+| `MAX_PEERS_PER_MACHINE` | | `5` | with device approval on: most peers one machine key may hold at once, 1 to 1000 (a further one gets 429 `too_many_devices`) |
+| `DEVICE_APPROVAL` | | `off` | `off`, `report` or `required`; anything else stops the start. `off` ignores the `Claimward-Device-Proof` header and reads no other `DEVICE_*` setting; `report` verifies proofs, logs and records pending requests, refuses nobody; `required` enforces the signed device list. See *Device approval* below |
+| `DEVICE_APPROVAL_ORIGIN` | with approval on | — | this server's own public origin, `https://host` or `https://host:port` (https only; no path, query, fragment or user). A proof is bound to it, so each server has its own value |
+| `DEVICE_LIST_FILE` | with approval on | — | the signed device list (a file produced by `claimward-devices`) |
+| `DEVICE_LIST_KEYS_FILE` | with approval on | — | the administrator's public keys, one `ed25519:<key>` per line; the root of trust (it must be **owned by root**, so the server's user cannot write it, and not writable by group or others; any other owner is refused and the list never becomes current) |
+| `DEVICE_LIST_AUDIENCE` | with approval on | — | the deployment name the list was signed for; identical on both servers and in `claimward-devices --audience` |
+| `DEVICE_LIST_MIN_VERSION` | | `0` | version floor: a list below it is refused (a whole number, 0 to 2^53-1) |
+| `DEVICE_LIST_REFRESH` | | `60s` | how often the list and the keys file are re-read, from `1s` to `60s`; it bounds the revocation latency |
+| `DEVICE_PENDING_MAX` | | `256` | approval requests kept in memory, 1 to 100000 (a further one gets 429 `too_many_pending`) |
 | `SERVER_NAME` | | none | display name published in the discovery document (`/.well-known/claimward-configuration`). Up to 100 characters, no control characters; unset means the document carries no name (none is invented) |
 | `SERVER_EXCLUSIVE` | | `false` | published in the discovery document: this server refuses to share the machine with other Claimward tunnels; clients refuse to connect it alongside others, and refuse others while it is connected. `true` or `false`; anything else stops the start |
 | `LISTEN_ADDR` | | `:8443` | HTTP control-plane listen address |
@@ -430,6 +437,160 @@ Clients need claimward-vpn-client v0.9.0 or later.
 | `GRPC_ENDPOINT` | | — | `host:port` advertised to clients for route streaming |
 | `DEBUG` | | — | any value enables debug logging |
 | `TLS_CERT` / `TLS_KEY` | | — | enable HTTPS **and TLS on the gRPC RouteService**. A route watch carries the bearer token, and claimward clients refuse a plaintext one except on loopback; without these, devices connect but get no live route updates |
+
+## Device approval
+
+Valid identity-provider credentials are, by default, enough to enroll from any
+computer. With device approval on, a machine must also be **approved by an
+administrator**: the client proves possession of a per-machine key on every
+enrollment (`Claimward-Device-Proof`, a signed header), and the server admits the
+machine only if its key is on a **signed list**. The administrator signs that
+list **offline**, with an Ed25519 key that never touches a server, and copies the
+same file to each server. A server holds no signing key, so a compromised server
+cannot approve anything, and servers that share nothing but that file still
+agree. Design and threat model: [`docs/design/device-approval.md`](docs/design/device-approval.md);
+an administrator guide for the documentation site
+([claimward/docs#57](https://github.com/claimward/docs/pull/57)) is in review and
+will be published there.
+
+> **Client prerequisite.** Enforcement needs a client that sends the proof and
+> exports an approval request. No released claimward-vpn-client does yet (v0.13.0
+> carries only the proof library and the key interface). Until one ships, keep
+> `DEVICE_APPROVAL=off`: in `required` mode every user would get
+> `403 device_proof_required`, and in `report` mode no fingerprint is recorded
+> to approve.
+
+### Modes
+
+| `DEVICE_APPROVAL` | Behaviour |
+|---|---|
+| `off` (default) | Nothing changes. The proof header is ignored and no `DEVICE_*` setting is read. |
+| `report` | Proofs are verified. A machine that would be refused is logged (`device approval (report): would refuse`, with the code, the e-mail and the machine fingerprint); **nobody is refused**. Only machines that are unknown, whose entry expired, or that meet no list are also recorded as pending; the other refusals (revoked, wrong identity, protection mismatch, no proof, no nonce) are logged only. Use it to learn which machines are in use before enforcing. |
+| `required` | Enroll and heartbeat need an approved machine key; every refusal below applies. |
+
+The discovery document carries `device_approval` (with the mode) in `report` and
+in `required`, so that clients send proofs only to servers that ask for them.
+
+### Roll-out: off, report, required
+
+1. Install `claimward-devices` on the administrator's workstation (built from
+   this repository: `go build ./cmd/claimward-devices`), create the signing key
+   and the first list (next section), and copy the list and the keys file to
+   **each** server.
+2. Set `DEVICE_APPROVAL=report` with the four settings it also needs (origin, list file, keys file, audience), restart, and
+   check the log for `device approval` (`state=current`) and for
+   `would refuse` lines. Old clients (no proof) are logged and keep working.
+3. Approve the machines you recognise, re-sign, copy. Repeat until `report`
+   would refuse nobody you want to keep.
+4. Set `DEVICE_APPROVAL=required`, one server at a time. Clients without a
+   proof then get `403 device_proof_required`.
+
+Peers enrolled before approval was switched on have no machine key; in
+`required` mode their next heartbeat answers `404 not_enrolled` and they
+re-enroll with a proof.
+
+### The `claimward-devices` tool
+
+Run it on the administrator's workstation, not on a server. Persistent flags:
+`--list <file>` (the signed list, the working state), `--signing-key <file>`,
+`--audience <name>` (the deployment's `DEVICE_LIST_AUDIENCE`) and `--keys <file>`
+to verify the held list with a keys file instead of the signing key's own public
+key. `show` needs `--list` and `--audience`; after a signing-key change, `approve`,
+`revoke` and `sign` need `--keys` too (a root-owned file holding the old and the
+new key), or the held list does not verify.
+The list is replaced atomically (temp file and rename) under a lock, and a new
+list must verify and be newer than the held one.
+
+| Command | What it does |
+|---|---|
+| `keygen --out <file>` | Creates the Ed25519 signing key (mode 0600, never overwrites) and prints the `ed25519:…` line for the servers' keys file. Keep the private key offline. |
+| `approve` | Adds a machine, bumps `version`, signs. Give exactly one of `--request <file>` (the approval request exported by the client) or `--key <file>` (a JWK), and exactly one of `--subject <issuer#sub>` (repeatable) or `--any-user`. Prints the fingerprint for you to compare, and `--fingerprint` makes the command fail if the key is not the one you expected. Other flags: `--label`, `--protection secure-enclave\|tpm\|software` (required with `--key`, which carries none), `--exp <RFC 3339>` (the entry stops being approved then), `--approved-by`, `--validity` (default 30 days; `revoke` takes it too), `--replace` (change an approved entry), `--reinstate` (allow a revoked key back), `--new` (create the list; the file must not exist). |
+| `revoke <fingerprint> --reason <text>` | Moves the machine to the revoked list (short form `CW-K7QF2-5XM4T-B3HLA-ZP6RD`, base32 letters A-Z and digits 2-7, with or without dashes but keeping the `CW` prefix, or 64 hex characters). |
+| `sign` | Renews the list: same version and entries, later `iat` and `exp` (`--validity`, default 30 days). |
+| `show` | Verifies the signature and prints version, validity, every device with its fingerprint, subjects and expiry, and every revoked key. |
+
+A subject is the server's `issuer#sub` (see *Identity providers*); the log line
+does not carry it, so ask the user or read it from the identity provider.
+`approve` never defaults it: `--subject` binds the machine to that identity (any
+other gets `device_not_for_identity`), `--any-user` is for shared machines.
+The request file carries no subject, and the server has no admin endpoint to
+list pending requests yet (planned); in `report` mode take the fingerprint from
+the log line, and confirm it with the person at the machine, by a channel the
+requester does not control, before approving.
+
+```sh
+claimward-devices keygen --out ~/admin-signing.key         # once; copy the printed line to DEVICE_LIST_KEYS_FILE
+claimward-devices --list devices.jwt --signing-key ~/admin-signing.key --audience vpn.example.org \
+  approve --new --request laptop-214.json --subject 'https://idp.example.org#3f1c9a'
+claimward-devices --list devices.jwt --signing-key ~/admin-signing.key --audience vpn.example.org show
+# then copy devices.jwt to DEVICE_LIST_FILE on BOTH servers (copy under a temporary name, then rename)
+```
+
+### Offline signing, rotation, revocation
+
+- **Validity.** A list is valid 30 days by default (31 at most). Re-sign with
+  `sign` before it expires; the log warns 7 days before. An expired, missing,
+  unverifiable or below-floor list is **fail closed** (below).
+- **Copying.** Copy the same file to both servers, atomically (write a temporary
+  name in the same directory, then `rename`). A reload that fails (unreadable,
+  badly signed, other audience, older version) is logged and ignored: the last
+  good list stays in force until its own expiry.
+- **Revocation latency** is the time to sign and copy plus `DEVICE_LIST_REFRESH`
+  (60 s at most). On an accepted list the server removes every peer whose
+  machine is no longer approved at once, and the peer's route stream ends
+  (`PermissionDenied`). A server the list has not reached keeps admitting the
+  machine: compare the `version` in each server's log (`device list accepted`).
+- **Version floor.** When a change removes or narrows access (`revoke`, narrowed
+  subjects, a shorter `--exp`, a changed protection), `claimward-devices` prints
+  `DEVICE_LIST_MIN_VERSION=<n>`. Copy the new list to every server **first**,
+  then set that value and restart one server at a time (a floor above the file's
+  version makes the server answer `503 device_list_unavailable`). It stops an old
+  signed list being replayed after a restart. The OpenBSD parent removes the
+  peers it added when the server restarts, so a restart ends that server's
+  tunnels.
+- **Signing key rotation.** The keys file may hold several keys (one per line,
+  `#` comments allowed) and is re-read at each refresh. Routine: add the new key
+  on both servers, then sign with it (`sign --signing-key new.key --keys <a
+  root-owned file holding both keys>`), copy, then remove the old one.
+  Compromise: an **empty** keys file is ignored (the servers keep the previous
+  keys, and log the error), so never just delete the stolen key. Write a keys file
+  that holds the new key and **not** the stolen one on both servers, and copy the
+  list signed by the new key at the same moment (sign with `--keys` naming a local
+  root-owned file with both keys, so the held list still verifies). One reload
+  then swaps both. Until the new list arrives, the servers are fail closed
+  (below): every tunnel drops at its next heartbeat, so prepare the files first.
+- **A machine key never rotates**: a new key is a new fingerprint and needs a new
+  approval; a reinstalled machine is a new machine.
+
+### Fail-closed behaviour
+
+With `required`, a missing, expired, unverifiable or below-floor list answers
+`503 device_list_unavailable` to new enrollments (the clients may fail over to
+the other server), and **every live tunnel is cut**: at its next heartbeat each
+peer answers `404 not_enrolled` and is removed, the route stream ends, and it
+cannot enroll again until a current list arrives. The server still starts without
+a list. A bad setting
+(unknown mode, a missing required setting, an `http` origin, a refresh outside
+`1s` to `60s`) stops the start. One forgotten signature therefore takes **both**
+servers down for **every user** at once, existing tunnels included, and the same
+happens with a floor above the file's version: put the renewal in a calendar.
+
+### Errors
+
+Shape unchanged: `{"error": "<code>", "message": "…"}`.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 401 | `use_device_nonce` | proof has no nonce or a stale one (valid 120 s); retry once with the `Claimward-Device-Nonce` response header |
+| 403 | `device_proof_required` | approval is required and the request carries no proof (an old client) |
+| 403 | `invalid_device_proof` | malformed proof, bad signature, or wrong method, URL (`DEVICE_APPROVAL_ORIGIN`), WireGuard key, token or time |
+| 403 | `device_not_approved` | machine key not on the list (or its entry expired); recorded as pending |
+| 403 | `device_revoked` | machine key was revoked |
+| 403 | `device_not_for_identity` | the machine is approved for other subjects |
+| 403 | `device_protection_mismatch` | the declared key protection differs from the approved one |
+| 429 | `too_many_pending` | `DEVICE_PENDING_MAX` reached; try again later |
+| 429 | `too_many_devices` | `MAX_DEVICES_PER_SUBJECT` or `MAX_PEERS_PER_MACHINE` reached |
+| 503 | `device_list_unavailable` | no current list: missing, expired, invalid, wrong audience or below the floor |
 
 ## Run locally (no WireGuard device needed)
 
