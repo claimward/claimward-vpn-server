@@ -26,6 +26,9 @@ type Peer struct {
 	// enrolled with approval off, or with no proof in report mode. The store is
 	// in memory, so it lives exactly as long as the peer does.
 	Machine string
+	// Prot is the key-protection class the machine proved at enrollment; the
+	// heartbeat holds the list entry to it (design 6.6.3, 6.6.6).
+	Prot string
 }
 
 // Store is an in-memory peer registry, safe for concurrent use.

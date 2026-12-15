@@ -30,10 +30,16 @@ type Server struct {
 	beforeSubscribe func() // test seam, nil in production
 	peers           *store.Store
 	recheck         time.Duration // idle re-authorisation period; DefaultRecheck when zero
+	gate            func(*store.Peer) bool
 }
 
 // New returns a RouteService server.
 func New(ts *tenant.Store, peers *store.Store) *Server { return &Server{tenants: ts, peers: peers} }
+
+// UsePeerGate sets a further rule a peer must keep satisfying for a stream to
+// stay open (device approval, design 7.1: the machine must still be approved).
+// Call it before serving; nil, the default, allows every peer.
+func (s *Server) UsePeerGate(allow func(*store.Peer) bool) { s.gate = allow }
 
 // Watch streams the caller's tenant routes (current + updates) until they leave.
 //
@@ -48,6 +54,9 @@ func (s *Server) Watch(req *routespb.WatchRequest, stream routespb.RouteService_
 	p := s.peers.Get(req.GetPublicKey())
 	if p == nil || p.Subject != claims.Subject {
 		return status.Error(codes.NotFound, "no enrollment of yours for this key")
+	}
+	if s.gate != nil && !s.gate(p) {
+		return status.Error(codes.PermissionDenied, "this device is no longer approved")
 	}
 	tenantID := p.Tenant
 	if _, ok := s.tenants.Get(tenantID); !ok || !s.tenants.IsMember(tenantID, claims.Tenancy()) {
@@ -124,6 +133,9 @@ func (s *Server) stillAuthorised(key, tenantID string, claims *auth.Claims) erro
 	p := s.peers.Get(key)
 	if p == nil || p.Subject != claims.Subject || p.Tenant != tenantID {
 		return status.Error(codes.NotFound, "enrollment ended")
+	}
+	if s.gate != nil && !s.gate(p) {
+		return status.Error(codes.PermissionDenied, "this device is no longer approved")
 	}
 	if _, ok := s.tenants.Get(tenantID); !ok || !s.tenants.IsMember(tenantID, claims.Tenancy()) {
 		return status.Error(codes.PermissionDenied, "you are no longer a member of the tenant")

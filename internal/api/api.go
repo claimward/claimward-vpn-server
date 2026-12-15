@@ -352,10 +352,9 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request, claims *au
 				ref.write(w)
 				return
 			}
+			// dc.machine is set only once a proof verified, whatever the
+			// list then said (list down, pending full, not approved...).
 			s.logWouldRefuse("enroll", ref, claims, dc.machine)
-			if ref != errNotApproved && ref != errRevoked && ref != errNotForUser && ref != errProtMismatch {
-				dc = deviceCheck{} // no verified proof: no machine recorded
-			}
 		}
 	}
 
@@ -374,7 +373,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request, claims *au
 				ref.write(w)
 				return
 			}
-			s.logWouldRefuse("enroll (cap)", ref, claims, dc.machine)
+			s.logWouldRefuse("enroll, per-machine cap", ref, claims, dc.machine)
 		}
 	}
 
@@ -426,6 +425,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request, claims *au
 	}
 	s.store.Put(&store.Peer{
 		Machine:     dc.machine,
+		Prot:        dc.prot,
 		PublicKey:   req.PublicKey,
 		Subject:     claims.Subject,
 		Email:       claims.Email,
@@ -518,9 +518,13 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, claims 
 		ok, capExp := s.peerDeviceOK(peer, time.Now())
 		if !ok {
 			s.mu.Lock()
+			// Judge again what is stored now: the key may have re-enrolled on
+			// an approved machine since the verdict above.
 			if cur := s.store.Get(req.PublicKey); cur != nil {
-				s.dropPeerLocked(cur, "machine not approved at heartbeat")
-				_ = s.syncFirewall()
+				if curOK, _ := s.peerDeviceOK(cur, time.Now()); !curOK {
+					s.dropPeerLocked(cur, "machine not approved at heartbeat")
+					s.resyncFirewall()
+				}
 			}
 			s.mu.Unlock()
 			writeErr(w, http.StatusNotFound, "not_enrolled", "no active enrollment for this key")

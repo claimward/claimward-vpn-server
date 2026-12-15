@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -120,6 +122,12 @@ func (s *Server) checkDevice(r *http.Request, claims *auth.Claims, req *protocol
 		return dc, errInvalidProof
 	}
 	now := d.now()
+	// A client with no nonce yet signs a proof without one (or with an empty
+	// one); the library cannot parse that, so it is told apart here and answered
+	// as design 4.3 says: 401 and a fresh nonce.
+	if noNonce(hs[0]) {
+		return dc, errUseNonce
+	}
 	p, err := deviceproof.Parse(hs[0])
 	if err != nil || !deviceproof.ValidProtection(p.Claims.Prot) {
 		return dc, errInvalidProof
@@ -141,6 +149,11 @@ func (s *Server) checkDevice(r *http.Request, claims *auth.Claims, req *protocol
 	list, st := d.list.Snapshot()
 	ref, unknown, exp := decide(list, st, dc.fp, dc.prot, claims.Subject, now)
 	dc.exp = exp
+	// Report mode collects every fingerprint in use (design 8.1), also while no
+	// list is in force: that is the natural roll-out, before the first list.
+	if !required && ref == errListDown {
+		unknown = true
+	}
 	if unknown {
 		// Only an identity already admitted, holding a key it proved, costs a
 		// slot (design 5).
@@ -157,6 +170,27 @@ func (s *Server) checkDevice(r *http.Request, claims *auth.Claims, req *protocol
 		}
 	}
 	return dc, ref
+}
+
+// noNonce is whether a proof's claims have no nonce member, or an empty one:
+// the only case the library's Parse refuses that design 4.3 answers with 401.
+// Anything it cannot read as a JSON object is left to Parse (403).
+func noNonce(proof string) bool {
+	parts := strings.Split(proof, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var c struct {
+		Nonce *string `json:"nonce"`
+	}
+	if json.Unmarshal(raw, &c) != nil {
+		return false
+	}
+	return c.Nonce == nil || *c.Nonce == ""
 }
 
 // decide is the list's answer for a verified machine key, in the order of
@@ -254,6 +288,13 @@ func (s *Server) peerDeviceOK(p *store.Peer, now time.Time) (ok bool, capExp int
 	if st != devices.Current || list == nil {
 		return false, 0
 	}
+	return judgePeer(list, p, now)
+}
+
+// judgePeer is peerDeviceOK on one snapshot: the entry must still be approved
+// for the peer's subject, not expired, and still of the protection class the
+// peer enrolled with (a narrowed class is a narrowed approval, design 6.6.6).
+func judgePeer(list *devices.List, p *store.Peer, now time.Time) (ok bool, capExp int64) {
 	var fp devices.Fingerprint
 	if b, err := hex.DecodeString(p.Machine); err != nil || len(b) != len(fp) {
 		return false, 0
@@ -261,10 +302,20 @@ func (s *Server) peerDeviceOK(p *store.Peer, now time.Time) (ok bool, capExp int
 		copy(fp[:], b)
 	}
 	status, dev, _ := list.Lookup(fp)
-	if status != devices.Approved || dev.Expired(now.Unix()) || !dev.AllowsSubject(p.Subject) {
+	if status != devices.Approved || dev.Expired(now.Unix()) || !dev.AllowsSubject(p.Subject) || dev.Protection != p.Prot {
 		return false, 0
 	}
 	return true, dev.Exp
+}
+
+// PeerAllowed is the gRPC Watch rule (design 7.1): the heartbeat's judgement,
+// without the removal. Outside required mode every peer is allowed.
+func (s *Server) PeerAllowed(p *store.Peer) bool {
+	if s.deviceMode() != config.DeviceApprovalRequired {
+		return true
+	}
+	ok, _ := s.peerDeviceOK(p, time.Now())
+	return ok
 }
 
 // dropPeerLocked removes a peer from the gateway, the store and the pool. The
@@ -293,20 +344,22 @@ func (s *Server) SweepDevices() {
 	if d == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// Only a list that is in force may remove anybody: a list that just
-	// lapsed is the heartbeat's business, not a mass removal here.
-	if _, st := d.list.Snapshot(); st != devices.Current {
+	// lapsed is the heartbeat's business, not a mass removal here. One snapshot
+	// judges every peer, so a list lapsing mid-loop cannot sweep the rest.
+	list, st := d.list.Snapshot()
+	if st != devices.Current || list == nil {
 		return
 	}
 	now := d.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	removed := false
 	for _, p := range s.store.List() {
 		if p.Machine == "" {
 			continue
 		}
-		if ok, _ := s.peerDeviceOK(p, now); !ok {
+		if ok, _ := judgePeer(list, p, now); !ok {
 			s.dropPeerLocked(p, "machine no longer approved")
 			removed = true
 		}

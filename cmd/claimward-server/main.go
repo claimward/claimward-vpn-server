@@ -248,7 +248,9 @@ func run(log *slog.Logger, link *privsep.Client) error {
 	opts = append(opts, grpcLimits()...)
 	grpcLn = limitConns(grpcLn)
 	gs := grpc.NewServer(append(opts, grpc.StreamInterceptor(grpcsrv.AuthStreamInterceptor(providers)))...)
-	routespb.RegisterRouteServiceServer(gs, grpcsrv.New(ts, st))
+	routes := grpcsrv.New(ts, st)
+	routes.UsePeerGate(srv.PeerAllowed)
+	routespb.RegisterRouteServiceServer(gs, routes)
 	go gs.Serve(grpcLn) //nolint:errcheck
 	go func() {
 		<-ctx.Done()

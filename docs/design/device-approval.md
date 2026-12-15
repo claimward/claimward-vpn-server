@@ -251,7 +251,9 @@ timestamp alone does not stop that, so the nonce is mandatory.
 - The server answers a proof with no nonce or a stale one with
   `401 use_device_nonce` and the header `Claimward-Device-Nonce`. The client
   retries once with it. Every successful response also carries a fresh
-  nonce.
+  nonce. A client that has none yet signs the proof without a `nonce` claim
+  (or an empty one) and gets that same 401, the proof being judged no
+  further.
 - Nonces are stateless: `base64url(expiry || HMAC-SHA-256(k, expiry))` with
   `k` drawn at start and kept in memory, lifetime 120 s. Nothing to store,
   nothing to exhaust, and a restart only costs clients one retry. "Nonce
@@ -684,7 +686,22 @@ Implementation notes (S3, no change of the wire format above):
   while the list is current; otherwise the heartbeat decides.
 - The pending store is keyed by (fingerprint, subject) and holds at most
   `DEVICE_PENDING_MAX` entries; entries older than 1 h are evicted when full.
-- In `report` mode `Peer.Machine` is set whenever a proof verified.
+- Nonce bootstrap: a client with no nonce yet signs a proof with no `nonce`
+  claim (or an empty one); the server answers it `401 use_device_nonce` with a
+  fresh `Claimward-Device-Nonce` before judging anything else, and the client
+  retries once with it. In `report` mode such a proof is logged ("would refuse
+  use_device_nonce"), the peer is admitted and no machine is recorded.
+- In `report` mode `Peer.Machine` is set whenever a proof verified, and the
+  fingerprint is collected as pending even while no list is in force or the
+  pending store is full.
+- `SweepDevices` judges every peer on one snapshot; the heartbeat judges again,
+  under the lock, the peer stored at that moment. A narrowed protection class
+  removes the peer at both (6.6.3 and 6.6.6 agree: `Peer.Prot` is compared).
+- The gRPC `Watch` applies the same machine check as the heartbeat, at its
+  start and at every recheck: a peer whose machine is no longer approved gets
+  `PermissionDenied`.
+- An approved entry past its `exp` is answered `device_not_approved` and is
+  recorded as pending.
 - `devices.HolderConfig.OnAccept` runs after an accepted list reload (the sweep).
 
 `device_proof_required` is `403`, not `401`, on purpose: current helpers

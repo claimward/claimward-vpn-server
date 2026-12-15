@@ -6,10 +6,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -176,7 +178,6 @@ func errCode(t *testing.T, w *httptest.ResponseRecorder) string {
 
 func TestDeviceRefusalsInRequiredMode(t *testing.T) {
 	m := newMachine(t)
-	other := newMachine(t)
 	soft := protocol.ProtectionSoftware
 	cases := []struct {
 		name   string
@@ -225,7 +226,6 @@ func TestDeviceRefusalsInRequiredMode(t *testing.T) {
 			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
 		}, 403, "device_not_for_identity"},
 	}
-	_ = other
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			e := newDevEnv(t, config.DeviceApprovalRequired)
@@ -306,8 +306,12 @@ func TestDevicePerMachineCap(t *testing.T) {
 func TestDevicePendingRecordedAndBounded(t *testing.T) {
 	e := newDevEnv(t, config.DeviceApprovalRequired)
 	soft := protocol.ProtectionSoftware
+	var first *machine
 	for i := 0; i < 3; i++ { // per-subject cap is 3
 		m := newMachine(t)
+		if first == nil {
+			first = m
+		}
 		k := newKey(t)
 		w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
 		if w.Code != 403 || errCode(t, w) != "device_not_approved" {
@@ -317,7 +321,14 @@ func TestDevicePendingRecordedAndBounded(t *testing.T) {
 	if n := pendingLen(t, e.s); n != 3 {
 		t.Fatalf("pending %d", n)
 	}
-	// The same machine again does not take a new slot.
+	// The same machine again does not take a new slot, even at the cap.
+	k0 := newKey(t)
+	if w := e.enroll(t, "alice", k0, first.proof(t, e.claims("alice", k0, e.nonce(), soft))); w.Code != 403 || errCode(t, w) != "device_not_approved" {
+		t.Fatalf("same machine: %d %s", w.Code, w.Body)
+	}
+	if n := pendingLen(t, e.s); n != 3 {
+		t.Fatalf("the same machine took a slot: pending %d", n)
+	}
 	// A fourth machine of the same subject is refused as flooding.
 	m := newMachine(t)
 	k := newKey(t)
@@ -485,20 +496,234 @@ func TestDevicePeerOK(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		machine string
+		subject string
+		prot    string
 		want    bool
 	}{
-		{"approved", hexfp, true},
-		{"empty", "", false},
-		{"unknown machine", newMachine(t).fp(t).Hex(), false},
-		{"a byte too many", hexfp + "00", false},
-		{"a byte missing", hexfp[:len(hexfp)-2], false},
-		{"not hex", hexfp[:len(hexfp)-1] + "z", false},
+		{"approved", hexfp, subAlice, soft, true},
+		{"empty", "", subAlice, soft, false},
+		{"unknown machine", newMachine(t).fp(t).Hex(), subAlice, soft, false},
+		{"a byte too many", hexfp + "00", subAlice, soft, false},
+		{"a byte missing", hexfp[:len(hexfp)-2], subAlice, soft, false},
+		{"not hex", hexfp[:len(hexfp)-1] + "z", subAlice, soft, false},
+		{"a class the list no longer holds", hexfp, subAlice, protocol.ProtectionTPM, false},
+		{"no class recorded", hexfp, subAlice, "", false},
 	} {
 		noPanic(t, c.name, func() {
-			if ok, _ := e.s.peerDeviceOK(&store.Peer{Machine: c.machine, Subject: subAlice}, now); ok != c.want {
+			p := &store.Peer{Machine: c.machine, Subject: c.subject, Prot: c.prot}
+			if ok, _ := e.s.peerDeviceOK(p, now); ok != c.want {
 				t.Errorf("%s: ok = %v", c.name, ok)
 			}
 		})
+	}
+}
+
+// A proof with no nonce, or an empty one, is the bootstrap of design 4.3: the
+// client has none yet. Required mode answers 401 and a fresh nonce; report mode
+// logs it, admits, and records no machine.
+func TestDeviceNonceBootstrap(t *testing.T) {
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	for _, drop := range []string{"missing", "empty"} {
+		t.Run("required/"+drop, func(t *testing.T) {
+			e := newDevEnv(t, config.DeviceApprovalRequired)
+			k := newKey(t)
+			w := e.enroll(t, "alice", k, withoutNonce(t, m.proof(t, e.claims("alice", k, "x", soft)), drop))
+			if w.Code != 401 || errCode(t, w) != "use_device_nonce" || w.Header().Get(protocol.HeaderDeviceNonce) == "" {
+				t.Fatalf("%d %s %v", w.Code, w.Body, w.Header())
+			}
+			if e.s.store.Get(k) != nil || pendingLen(t, e.s) != 0 {
+				t.Error("a nonceless proof left a peer or a pending entry")
+			}
+		})
+		t.Run("report/"+drop, func(t *testing.T) {
+			e := newDevEnv(t, config.DeviceApprovalReport)
+			var logs bytes.Buffer
+			e.s.log = slog.New(slog.NewTextHandler(&logs, nil))
+			k := newKey(t)
+			w := e.enroll(t, "alice", k, withoutNonce(t, m.proof(t, e.claims("alice", k, "x", soft)), drop))
+			if w.Code != 200 {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			if p := e.s.store.Get(k); p == nil || p.Machine != "" {
+				t.Errorf("peer %+v", p)
+			}
+			if !strings.Contains(logs.String(), "use_device_nonce") {
+				t.Errorf("not logged: %s", logs.String())
+			}
+		})
+	}
+	// Garbage stays a 403: only a readable claims object without a nonce is the bootstrap.
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	for _, junk := range []string{"a.!!.c", "a.e30.c.d", "a." + "bm90anNvbg" + ".c"} {
+		if w := e.enroll(t, "alice", newKey(t), junk); w.Code != 403 {
+			t.Errorf("%q: %d", junk, w.Code)
+		}
+	}
+}
+
+// withoutNonce re-encodes a proof's claims with the nonce member deleted or
+// emptied; the signature no longer holds, which is fine: it is never reached.
+func withoutNonce(t *testing.T, proof, how string) string {
+	t.Helper()
+	parts := strings.Split(proof, ".")
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c map[string]any
+	if err := json.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	if how == "missing" {
+		delete(c, "nonce")
+	} else {
+		c["nonce"] = ""
+	}
+	raw, _ = json.Marshal(c)
+	parts[1] = base64.RawURLEncoding.EncodeToString(raw)
+	return strings.Join(parts, ".")
+}
+
+// Report mode learns the machine from every verified proof, also when the list
+// is down or the pending store is full (design 8.1).
+func TestDeviceReportModeCollectsWhateverVerified(t *testing.T) {
+	soft := protocol.ProtectionSoftware
+	e := newDevEnv(t, config.DeviceApprovalReport)
+	e.fl.st.Store(int32(devices.Unavailable))
+	m := newMachine(t)
+	k := newKey(t)
+	if w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft))); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if p := e.s.store.Get(k); p.Machine != m.fp(t).Hex() {
+		t.Errorf("list down: machine %q", p.Machine)
+	}
+	if n := pendingLen(t, e.s); n != 1 {
+		t.Errorf("list down: pending %d, want the fingerprint collected", n)
+	}
+	// Pending full (4 in all): admitted all the same, machine kept.
+	e = newDevEnv(t, config.DeviceApprovalReport)
+	for i, who := range []string{"alice", "alice", "alice", "bob", "bob"} {
+		mi := newMachine(t)
+		ki := newKey(t)
+		if w := e.enroll(t, who, ki, mi.proof(t, e.claims(who, ki, e.nonce(), soft))); w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		if p := e.s.store.Get(ki); p.Machine != mi.fp(t).Hex() {
+			t.Errorf("enrollment %d: machine %q", i, p.Machine)
+		}
+	}
+	if n := pendingLen(t, e.s); n != 4 {
+		t.Errorf("pending %d, want 4", n)
+	}
+}
+
+// A protection class narrowed in the list is a narrowed approval: heartbeat
+// and sweep agree (design 6.6.3, 6.6.6).
+func TestDeviceProtectionNarrowedRemovesThePeer(t *testing.T) {
+	soft := protocol.ProtectionSoftware
+	for _, via := range []string{"heartbeat", "sweep"} {
+		t.Run(via, func(t *testing.T) {
+			e := newDevEnv(t, config.DeviceApprovalRequired)
+			m := newMachine(t)
+			e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+			k := newKey(t)
+			if w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft))); w.Code != 200 {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			if p := e.s.store.Get(k); p.Prot != soft {
+				t.Fatalf("prot %q", p.Prot)
+			}
+			e.fl.set(t, []devices.Device{m.device(t, protocol.ProtectionTPM, nil, 0)})
+			if via == "sweep" {
+				e.s.SweepDevices()
+			} else if w := call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: k}); w.Code != 404 {
+				t.Fatalf("heartbeat %d %s", w.Code, w.Body)
+			}
+			if e.s.store.Get(k) != nil {
+				t.Error("a peer of a narrowed class stayed")
+			}
+		})
+	}
+}
+
+// The heartbeat judges the peer, then judges again what is stored under the
+// lock: a key that re-enrolled on an approved machine in between stays.
+func TestDeviceHeartbeatRejudgesUnderTheLock(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	k := newKey(t)
+	if w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft))); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	good := e.fl.l.Load()
+	e.fl.set(t, nil) // the first look: not approved
+	e.fl.calls.Store(0)
+	e.fl.hook = func(n int32) {
+		if n == 2 { // the look under the lock: approved again
+			e.fl.l.Store(good)
+		}
+	}
+	if w := call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: k}); w.Code != 404 {
+		t.Fatalf("heartbeat %d %s", w.Code, w.Body)
+	}
+	if e.s.store.Get(k) == nil {
+		t.Error("a peer approved under the lock was dropped on a stale verdict")
+	}
+}
+
+// One snapshot judges the whole sweep: a list that lapses after the first look
+// removes nobody.
+func TestDeviceSweepUsesOneSnapshot(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	var keys []string
+	for i := 0; i < 2; i++ {
+		k := newKey(t)
+		keys = append(keys, k)
+		if w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft))); w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	}
+	e.fl.calls.Store(0)
+	e.fl.hook = func(n int32) {
+		if n >= 2 {
+			e.fl.st.Store(int32(devices.Expired))
+		}
+	}
+	e.s.SweepDevices()
+	if n := e.fl.calls.Load(); n != 1 {
+		t.Errorf("the sweep looked at the list %d times", n)
+	}
+	for _, k := range keys {
+		if e.s.store.Get(k) == nil {
+			t.Error("a peer was swept on a list that was in force at the sweep's snapshot")
+		}
+	}
+}
+
+func TestDevicePeerAllowed(t *testing.T) {
+	soft := protocol.ProtectionSoftware
+	m := newMachine(t)
+	p := &store.Peer{Machine: m.fp(t).Hex(), Subject: subAlice, Prot: soft}
+	for _, mode := range []config.DeviceApprovalMode{config.DeviceApprovalOff, config.DeviceApprovalReport} {
+		e := newDevEnv(t, mode)
+		if !e.s.PeerAllowed(&store.Peer{}) {
+			t.Errorf("%q: a peer was refused outside required mode", mode)
+		}
+	}
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	if e.s.PeerAllowed(p) {
+		t.Error("an unapproved machine was allowed")
+	}
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	if !e.s.PeerAllowed(p) {
+		t.Error("an approved machine was refused")
 	}
 }
 
@@ -560,13 +785,29 @@ func TestDeviceOffIgnoresProofAndAddsNoHeader(t *testing.T) {
 }
 
 func TestDeviceOffCostsNothing(t *testing.T) {
-	s, _ := newServer(t)
+	e := newDevEnv(t, config.DeviceApprovalOff)
+	k := newKey(t)
+	if w := call(t, e.h, protocol.PathEnroll, "alice", protocol.EnrollRequest{PublicKey: k}); w.Code != 200 || w.Header().Get(protocol.HeaderDeviceNonce) != "" {
+		t.Fatalf("enroll %d %v", w.Code, w.Header())
+	}
+	if w := call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: k}); w.Code != 200 || w.Header().Get(protocol.HeaderDeviceNonce) != "" {
+		t.Fatalf("heartbeat %d %v", w.Code, w.Header())
+	}
+	// Off never reads the list, and its rules allocate nothing.
+	if n := e.fl.calls.Load(); n != 0 {
+		t.Errorf("off mode read the list %d times", n)
+	}
+	p := e.s.store.Get(k)
 	if n := testing.AllocsPerRun(100, func() {
-		if s.deviceMode() != config.DeviceApprovalOff {
+		if e.s.deviceMode() != config.DeviceApprovalOff || !e.s.PeerAllowed(p) {
 			t.Fatal("mode")
 		}
+		e.s.SweepDevices()
 	}); n != 0 {
 		t.Errorf("%v allocations", n)
+	}
+	if e.fl.calls.Load() != 0 {
+		t.Error("the sweep or the gate read the list in off mode")
 	}
 }
 
@@ -618,6 +859,7 @@ func TestNonce(t *testing.T) {
 // Bomb: an enrollment body far over the 64 KiB bound is refused before any
 // device work, and so is a header far over the proof bound.
 func TestDeviceOversizeInputsAreRefused(t *testing.T) {
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(512 << 20))
 	e := newDevEnv(t, config.DeviceApprovalRequired)
 	big := `{"public_key":"` + aliceKey + `","device":{"name":"` + strings.Repeat("a", 1<<20) + `"}}`
 	r := httptest.NewRequest(http.MethodPost, protocol.PathEnroll, strings.NewReader(big))
@@ -660,7 +902,8 @@ func FuzzDeviceProofHeader(f *testing.F) {
 		r.Header.Set(protocol.HeaderDeviceProof, hdr)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code == 200 || w.Code >= 500 && w.Code != 503 {
+		// The list is in force, so not even a 503 is a legitimate answer.
+		if w.Code == 200 || w.Code >= 500 {
 			t.Fatalf("a junk proof got %d", w.Code)
 		}
 	})
