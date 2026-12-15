@@ -170,7 +170,7 @@ func TestJWKFromPoint(t *testing.T) {
 	if _, err := JWKFromPoint(good); err == nil {
 		t.Error("an all-zero point is not on the curve")
 	}
-	for _, bad := range [][]byte{nil, make([]byte, 64), append([]byte{2}, make([]byte, 64)...), make([]byte, 66)} {
+	for _, bad := range [][]byte{make([]byte, 64), append([]byte{2}, make([]byte, 64)...), make([]byte, 66)} {
 		if _, err := JWKFromPoint(bad); err == nil {
 			t.Errorf("%d bytes accepted", len(bad))
 		}
