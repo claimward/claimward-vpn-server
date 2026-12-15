@@ -36,7 +36,7 @@ func TestUnveiledAddsTheDeviceFiles(t *testing.T) {
 }
 
 func TestStartDeviceListOffDoesNothing(t *testing.T) {
-	h, err := startDeviceList(context.Background(), &config.Config{DeviceApproval: config.DeviceApprovalOff}, slog.Default())
+	h, err := startDeviceList(context.Background(), &config.Config{DeviceApproval: config.DeviceApprovalOff}, slog.Default(), nil)
 	if h != nil || err != nil {
 		t.Errorf("approval off: holder %v err %v, want nil nil", h, err)
 	}
@@ -44,7 +44,7 @@ func TestStartDeviceListOffDoesNothing(t *testing.T) {
 
 func TestStartDeviceListRefusesABadHolderConfig(t *testing.T) {
 	cfg := &config.Config{DeviceApproval: config.DeviceApprovalRequired} // no files, no audience
-	h, err := startDeviceList(context.Background(), cfg, slog.Default())
+	h, err := startDeviceList(context.Background(), cfg, slog.Default(), nil)
 	if h != nil || err == nil || err.Error() != "devices: HolderConfig.ListPath is required" {
 		t.Errorf("holder %v err %v, want the ListPath refusal", h, err)
 	}
@@ -86,7 +86,7 @@ func TestStartDeviceListMissingFilesStartsUnavailable(t *testing.T) {
 		DeviceListFile: dir + "/list", DeviceListKeysFile: dir + "/keys", DeviceListAudience: "vpn.example.org",
 		DeviceListRefresh: 60e9,
 	}
-	h, err := startDeviceList(ctx, cfg, log)
+	h, err := startDeviceList(ctx, cfg, log, nil)
 	if err != nil || h == nil {
 		t.Fatalf("holder %v err %v, want a holder", h, err)
 	}

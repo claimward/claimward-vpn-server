@@ -21,6 +21,14 @@ type Peer struct {
 	// Tenant is the tenant chosen for this session: the routes it gets, and
 	// the membership heartbeats are checked against.
 	Tenant string
+	// Machine is the lower-case hex fingerprint of the approved machine key
+	// that enrolled this peer (device approval, design 6.6); empty for a peer
+	// enrolled with approval off, or with no proof in report mode. The store is
+	// in memory, so it lives exactly as long as the peer does.
+	Machine string
+	// Prot is the key-protection class the machine proved at enrollment; the
+	// heartbeat holds the list entry to it (design 6.6.3, 6.6.6).
+	Prot string
 }
 
 // Store is an in-memory peer registry, safe for concurrent use.

@@ -223,9 +223,14 @@ func run(log *slog.Logger, link *privsep.Client) error {
 		log.Info("go-authn WireGuard registry", "provider", gp.ID, "issuer", gp.OIDCIssuer, "gateway_client", gp.GatewayClientID, "interval", cfg.PeerListInterval)
 	}
 
-	// The device list (S2): loaded and refreshed, enforced by nobody yet.
-	if _, err := startDeviceList(ctx, cfg, log); err != nil {
+	// The device list (S2), loaded and refreshed; the API enforces it (S3) and
+	// sweeps the peers of a machine that left it on every accepted reload.
+	devs, err := startDeviceList(ctx, cfg, log, srv.SweepDevices)
+	if err != nil {
 		return err
+	}
+	if devs != nil {
+		srv.UseDevices(devs)
 	}
 
 	// gRPC RouteService: streams per-tenant route pushes to clients.
@@ -243,7 +248,9 @@ func run(log *slog.Logger, link *privsep.Client) error {
 	opts = append(opts, grpcLimits()...)
 	grpcLn = limitConns(grpcLn)
 	gs := grpc.NewServer(append(opts, grpc.StreamInterceptor(grpcsrv.AuthStreamInterceptor(providers)))...)
-	routespb.RegisterRouteServiceServer(gs, grpcsrv.New(ts, st))
+	routes := grpcsrv.New(ts, st)
+	routes.UsePeerGate(srv.PeerAllowed)
+	routespb.RegisterRouteServiceServer(gs, routes)
 	go gs.Serve(grpcLn) //nolint:errcheck
 	go func() {
 		<-ctx.Done()

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/claimward/claimward-vpn-client/pkg/protocol"
@@ -54,6 +55,9 @@ type Server struct {
 	// fwSync reinstalls the gateway's firewall from the current peers and
 	// tenants (internal/fw); nil means no firewall (tests, dry-run).
 	fwSync func() error
+
+	// dev is device approval's state (device.go); nil until UseDevices.
+	dev atomic.Pointer[deviceState]
 }
 
 // Registry says whose a WireGuard key is, and until when -- the go-authn
@@ -269,6 +273,9 @@ func (s *Server) handleConfiguration(w http.ResponseWriter, _ *http.Request) {
 	if len(s.cfg.Logo) > 0 {
 		doc.Logo = &protocol.Logo{Path: protocol.PathWellKnownLogo, SHA256: s.cfg.LogoSHA256}
 	}
+	if m := s.deviceMode(); m != config.DeviceApprovalOff {
+		doc.DeviceApproval = &protocol.DeviceApproval{Mode: string(m), Alg: []string{protocol.DeviceProofAlg}}
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	writeJSON(w, http.StatusOK, doc)
@@ -329,12 +336,46 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request, claims *au
 		return
 	}
 
+	// Device approval (design 8.2): the proof and the list, before the lock. Off
+	// is one comparison and nothing else.
+	var dc deviceCheck
+	mode := s.deviceMode()
+	if mode != config.DeviceApprovalOff {
+		required := mode == config.DeviceApprovalRequired
+		var ref *refusal
+		dc, ref = s.checkDevice(r, claims, &req, required)
+		if ref != nil {
+			if required {
+				if ref == errUseNonce {
+					s.setNonce(w)
+				}
+				ref.write(w)
+				return
+			}
+			// dc.machine is set only once a proof verified, whatever the
+			// list then said (list down, pending full, not approved...).
+			s.logWouldRefuse("enroll", ref, claims, dc.machine)
+		}
+	}
+
 	// ⛔ One critical section from Get to Put: two concurrent enrollments of one
 	// key used to both see "not enrolled", allocate two addresses and leave one
 	// owned by nobody. Departures take the same lock, so an address is never
 	// released under an enrollment that is about to reuse it.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if mode != config.DeviceApprovalOff {
+		// The list may have moved since the check: decide again on the snapshot
+		// now in force, and count the machine's peers under the lock (6.6.5).
+		if ref := s.recheckDevice(mode, &dc, claims, req.PublicKey); ref != nil {
+			if mode == config.DeviceApprovalRequired {
+				ref.write(w)
+				return
+			}
+			s.logWouldRefuse("enroll, per-machine cap", ref, claims, dc.machine)
+		}
+	}
 
 	// Reuse the existing assignment if this device is already enrolled.
 	var ip net.IP
@@ -376,7 +417,15 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request, claims *au
 		return
 	}
 
+	if dc.exp > 0 && mode == config.DeviceApprovalRequired {
+		// A lease never outlives the approval it rests on.
+		if e := time.Unix(dc.exp, 0); e.Before(expiry) {
+			expiry = e
+		}
+	}
 	s.store.Put(&store.Peer{
+		Machine:     dc.machine,
+		Prot:        dc.prot,
 		PublicKey:   req.PublicKey,
 		Subject:     claims.Subject,
 		Email:       claims.Email,
@@ -404,6 +453,9 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request, claims *au
 
 	s.metrics.EnrollInc(tenantID)
 	s.log.Info("enrolled tenant routes", "tenant", tenantID, "email", claims.Email, "routes", rs.AllowedIPs)
+	if mode != config.DeviceApprovalOff {
+		s.setNonce(w)
+	}
 	writeJSON(w, http.StatusOK, protocol.EnrollResponse{
 		AssignedIP:          ip.String() + "/32",
 		ServerPublicKey:     s.serverPubKey,
@@ -461,7 +513,33 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, claims 
 		writeErr(w, http.StatusForbidden, "key_not_registered", "this device's key is no longer registered with the identity provider")
 		return
 	}
+	if s.deviceMode() == config.DeviceApprovalRequired {
+		// The machine must still be approved for this person (design 6.6.3).
+		ok, capExp := s.peerDeviceOK(peer, time.Now())
+		if !ok {
+			s.mu.Lock()
+			// Judge again what is stored now: the key may have re-enrolled on
+			// an approved machine since the verdict above.
+			if cur := s.store.Get(req.PublicKey); cur != nil {
+				if curOK, _ := s.peerDeviceOK(cur, time.Now()); !curOK {
+					s.dropPeerLocked(cur, "machine not approved at heartbeat")
+					s.resyncFirewall()
+				}
+			}
+			s.mu.Unlock()
+			writeErr(w, http.StatusNotFound, "not_enrolled", "no active enrollment for this key")
+			return
+		}
+		if capExp > 0 {
+			if e := time.Unix(capExp, 0); e.Before(expiry) {
+				expiry = e
+			}
+		}
+	}
 	s.store.Renew(req.PublicKey, expiry)
+	if s.deviceMode() != config.DeviceApprovalOff {
+		s.setNonce(w)
+	}
 	writeJSON(w, http.StatusOK, protocol.HeartbeatResponse{LeaseExpiresAt: expiry})
 }
 
