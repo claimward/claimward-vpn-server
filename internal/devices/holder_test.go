@@ -518,6 +518,19 @@ func TestHolderClockStepBackDoesNotDropTheListOnAKeyChange(t *testing.T) {
 	}
 }
 
+// With no list held, a key change has nothing to re-verify and says nothing about it.
+func TestHolderKeyChangeWithNoListIsSilent(t *testing.T) {
+	r := newRig(t, 0)
+	r.disk.listErr = errors.New("not there yet")
+	r.h.Reload()
+	extra, _ := admin(t)
+	r.disk.keys = []byte(FormatPublicKey(r.pub) + "\n" + FormatPublicKey(extra) + "\n")
+	r.h.Reload()
+	if strings.Contains(r.log.String(), "re-verified") || strings.Contains(r.log.String(), "no longer verified") {
+		t.Errorf("a key change with no list held logged a re-verification:\n%s", r.log)
+	}
+}
+
 // The expiry warning is once per accepted list: a second list accepted near its
 // exp warns again.
 func TestHolderExpiryWarningRearmsOnAccept(t *testing.T) {
