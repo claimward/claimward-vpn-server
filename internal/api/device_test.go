@@ -314,7 +314,7 @@ func TestDevicePendingRecordedAndBounded(t *testing.T) {
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 	}
-	if n := e.s.Pending().Len(); n != 3 {
+	if n := pendingLen(t, e.s); n != 3 {
 		t.Fatalf("pending %d", n)
 	}
 	// The same machine again does not take a new slot.
@@ -325,7 +325,7 @@ func TestDevicePendingRecordedAndBounded(t *testing.T) {
 	if w.Code != 429 || errCode(t, w) != "too_many_pending" {
 		t.Fatalf("flood: %d %s", w.Code, w.Body)
 	}
-	if n := e.s.Pending().Len(); n != 3 {
+	if n := pendingLen(t, e.s); n != 3 {
 		t.Fatalf("pending grew to %d", n)
 	}
 }
@@ -350,8 +350,8 @@ func TestDeviceReportModeNeverRefuses(t *testing.T) {
 	if p := e.s.store.Get(k2); p.Machine != m.fp(t).Hex() {
 		t.Errorf("machine %q", p.Machine)
 	}
-	if e.s.Pending().Len() != 1 {
-		t.Errorf("pending %d", e.s.Pending().Len())
+	if n := pendingLen(t, e.s); n != 1 {
+		t.Errorf("pending %d", n)
 	}
 	// Garbage proof: admitted without machine.
 	k3 := newKey(t)
@@ -409,7 +409,7 @@ func TestDeviceSweepAndHeartbeat(t *testing.T) {
 	}
 	// Revocation: the sweep removes, the heartbeat would too.
 	e.fl.set(t, nil, m.fp(t))
-	e.s.SweepDevices()
+	noPanic(t, "sweep of a revoked machine", e.s.SweepDevices)
 	if e.s.store.Get(k) != nil {
 		t.Fatal("revoked machine's peer survived the sweep")
 	}
@@ -420,7 +420,7 @@ func TestDeviceSweepAndHeartbeat(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	e.fl.st.Store(int32(devices.Expired))
-	e.s.SweepDevices()
+	noPanic(t, "sweep of an expired list", e.s.SweepDevices)
 	if e.s.store.Get(k2) == nil {
 		t.Fatal("an expired list swept a peer")
 	}
@@ -433,11 +433,23 @@ func TestDeviceSweepAndHeartbeat(t *testing.T) {
 func noPanic(t *testing.T, what string, f func()) {
 	t.Helper()
 	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("%s crashed: %v", what, r)
+		if recover() != nil {
+			t.Errorf("%s crashed", what)
 		}
 	}()
 	f()
+}
+
+// pendingLen reads the pending store's size; a missing store is a failure
+// and -1, not a crash.
+func pendingLen(t *testing.T, s *Server) int {
+	t.Helper()
+	p := s.Pending()
+	if p == nil {
+		t.Error("no pending store")
+		return -1
+	}
+	return p.Len()
 }
 
 // The list can change between the check and the Put: the in-lock decision is
@@ -618,7 +630,7 @@ func TestDeviceOversizeInputsAreRefused(t *testing.T) {
 	if w := e.enroll(t, "alice", k, strings.Repeat("a", 1<<20)); w.Code != 403 || errCode(t, w) != "invalid_device_proof" {
 		t.Errorf("oversize header: %d %s", w.Code, w.Body)
 	}
-	if e.s.Pending().Len() != 0 {
+	if pendingLen(t, e.s) != 0 {
 		t.Error("oversize input recorded a pending request")
 	}
 }
