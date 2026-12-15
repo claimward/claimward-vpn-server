@@ -135,6 +135,19 @@ func runParent(log *slog.Logger, g config.Gateway) error {
 	return fmt.Errorf("the unprivileged process ended: %v", waitErr)
 }
 
+// unveilFile unveils p read-only. A path that is allowed to be missing (the
+// device list: design 6.6.6 says no list yet is a 503, not a failed start)
+// is skipped with a warning; it stays invisible to this process, so a file
+// created later is not read until the server restarts.
+func unveilFile(p string, mayBeMissing bool, log *slog.Logger) error {
+	err := unix.Unveil(p, "r")
+	if err != nil && mayBeMissing && errors.Is(err, unix.ENOENT) {
+		log.Warn("device approval file is not there to unveil; it will not be read until a restart", "path", p)
+		return nil
+	}
+	return err
+}
+
 // lockdown unveils the files that remain and pledges. ⛔ Any failure stops the
 // server: a process that could not restrict itself serves nobody.
 func lockdown(cfg *config.Config, log *slog.Logger) error {
@@ -146,14 +159,7 @@ func lockdown(cfg *config.Config, log *slog.Logger) error {
 		if p == "" {
 			continue
 		}
-		if err := unix.Unveil(p, "r"); err != nil {
-			if optional[p] && errors.Is(err, unix.ENOENT) {
-				// Design 6.6.6: no list yet is a 503, not a failed start. The
-				// path stays invisible to this process, so a list created
-				// later is not read until the server restarts.
-				log.Warn("device approval file is not there to unveil; it will not be read until a restart", "path", p)
-				continue
-			}
+		if err := unveilFile(p, optional[p], log); err != nil {
 			return fmt.Errorf("unveil %s: %w", p, err)
 		}
 	}

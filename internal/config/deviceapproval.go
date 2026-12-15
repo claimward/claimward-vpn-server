@@ -114,13 +114,12 @@ func checkOrigin(s string) error {
 	bad := fmt.Errorf("DEVICE_APPROVAL_ORIGIN %q: want https://host or https://host:port", s)
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-		(u.Path != "" && u.Path != "/") || u.Opaque != "" {
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return bad
 	}
-	// Any query or fragment, even an empty one ("?", "#"), is refused: an
-	// empty one leaves no trace in the parsed fields. An empty port ("host:")
-	// parses as no port at all.
-	if strings.ContainsAny(s, "?#") || strings.HasSuffix(u.Host, ":") {
+	// An empty query ("?"), an empty fragment ("#") and an empty port ("host:")
+	// leave no trace in the parsed fields above.
+	if u.ForceQuery || strings.HasSuffix(s, "#") || strings.HasSuffix(u.Host, ":") {
 		return bad
 	}
 	if p := u.Port(); p != "" {
