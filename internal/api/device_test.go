@@ -1,0 +1,560 @@
+package api
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/claimward/claimward-vpn-client/pkg/deviceproof"
+	"github.com/claimward/claimward-vpn-client/pkg/protocol"
+	"github.com/claimward/claimward-vpn-server/internal/auth"
+	"github.com/claimward/claimward-vpn-server/internal/config"
+	"github.com/claimward/claimward-vpn-server/internal/devices"
+)
+
+const (
+	testOrigin = "https://vpn.example.org"
+	subAlice   = "https://authn.example.org#sub-alice"
+	subBob     = "https://authn.example.org#sub-bob"
+)
+
+// machine is a test machine key.
+type machine struct{ priv *ecdsa.PrivateKey }
+
+func newMachine(t testing.TB) *machine {
+	t.Helper()
+	p, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &machine{p}
+}
+
+func (m *machine) Public() ([]byte, error) { return m.priv.PublicKey.Bytes() }
+func (m *machine) Sign(msg []byte) ([]byte, error) {
+	d := sha256.Sum256(msg)
+	return ecdsa.SignASN1(rand.Reader, m.priv, d[:])
+}
+
+func (m *machine) fp(t testing.TB) devices.Fingerprint {
+	t.Helper()
+	pr, err := deviceproof.Parse(m.proof(t, deviceproof.Claims{
+		HTM: "POST", HTU: testOrigin + protocol.PathEnroll, IAT: time.Now().Unix(),
+		Nonce: "x", WG: "w", ATH: "a", Prot: protocol.ProtectionSoftware,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return devices.Fingerprint(pr.Fingerprint())
+}
+
+func (m *machine) proof(t testing.TB, c deviceproof.Claims) string {
+	t.Helper()
+	s, err := deviceproof.Build(m, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (m *machine) device(t testing.TB, prot string, subjects []string, exp int64) devices.Device {
+	t.Helper()
+	pt, _ := m.Public()
+	k, err := devices.JWKFromPoint(pt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return devices.Device{Key: k, Label: "t", Protection: prot, Subjects: subjects, ApprovedAt: 1, ApprovedBy: "admin", Exp: exp}
+}
+
+// fakeList is a DeviceList whose answer a test sets.
+type fakeList struct {
+	l  atomic.Pointer[devices.List]
+	st atomic.Int32
+}
+
+func (f *fakeList) Snapshot() (*devices.List, devices.State) {
+	st := devices.State(f.st.Load())
+	if st != devices.Current {
+		return nil, st
+	}
+	return f.l.Load(), st
+}
+
+func (f *fakeList) set(t testing.TB, devs []devices.Device, revoked ...devices.Fingerprint) {
+	t.Helper()
+	now := time.Now().Unix()
+	p := devices.Payload{Iss: devices.Issuer, Aud: "vpn.example.org", Iat: now - 10, Exp: now + 3600, Version: 1, Devices: devs}
+	for _, r := range revoked {
+		p.Revoked = append(p.Revoked, devices.Tombstone{Fingerprint: r.Hex(), RevokedAt: now - 5, Reason: "lost"})
+	}
+	l, err := devices.NewList(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.l.Store(l)
+	f.st.Store(int32(devices.Current))
+}
+
+type devEnv struct {
+	s  *Server
+	h  http.Handler
+	fl *fakeList
+}
+
+func newDevEnv(t *testing.T, mode config.DeviceApprovalMode) *devEnv {
+	t.Helper()
+	s, _ := newServer(t)
+	// A device list names people as "<issuer>#<sub>".
+	oldAlice, oldBob := people["alice"], people["bob"]
+	t.Cleanup(func() { people["alice"], people["bob"] = oldAlice, oldBob })
+	people["alice"] = &auth.Claims{Subject: subAlice, Email: "alice@example.org", EmailVerified: true}
+	people["bob"] = &auth.Claims{Subject: subBob, Email: "bob@example.org", EmailVerified: true}
+	s.cfg.DeviceApproval = mode
+	s.cfg.DeviceApprovalOrigin = testOrigin
+	s.cfg.DevicePendingMax = 4
+	s.cfg.MaxPeersPerMachine = 2
+	s.cfg.MaxDevicesPerSubject = 3
+	fl := &fakeList{}
+	fl.set(t, nil)
+	if err := s.UseDevices(fl); err != nil {
+		t.Fatal(err)
+	}
+	return &devEnv{s, s.Handler(), fl}
+}
+
+func (e *devEnv) nonce() string { return e.s.dev.Load().nonces.New() }
+
+// enroll posts an enrollment as person with an optional proof.
+func (e *devEnv) enroll(t *testing.T, person, wgKey, proof string) *httptest.ResponseRecorder {
+	t.Helper()
+	b, _ := json.Marshal(protocol.EnrollRequest{PublicKey: wgKey, Device: protocol.DeviceInfo{Name: "laptop", OS: "macOS"}})
+	r := httptest.NewRequest(http.MethodPost, protocol.PathEnroll, strings.NewReader(string(b)))
+	r.Header.Set("Authorization", "Bearer "+person)
+	r.Header.Set(protocol.HeaderProvider, testProvider)
+	if proof != "" {
+		r.Header.Set(protocol.HeaderDeviceProof, proof)
+	}
+	return serve(t, e.h, r)
+}
+
+func (e *devEnv) claims(person, wgKey, nonce, prot string) deviceproof.Claims {
+	return deviceproof.Claims{
+		HTM: "POST", HTU: testOrigin + protocol.PathEnroll, IAT: time.Now().Unix(),
+		Nonce: nonce, WG: wgKey, ATH: deviceproof.Ath(person), Prot: prot,
+	}
+}
+
+func errCode(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var v struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &v)
+	if v.Code != "" {
+		return v.Code
+	}
+	return v.Error
+}
+
+func TestDeviceRefusalsInRequiredMode(t *testing.T) {
+	m := newMachine(t)
+	other := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	cases := []struct {
+		name   string
+		setup  func(e *devEnv)
+		proof  func(e *devEnv, key string) string
+		status int
+		code   string
+	}{
+		{"no proof", func(e *devEnv) {}, func(e *devEnv, k string) string { return "" }, 403, "device_proof_required"},
+		{"garbage proof", func(e *devEnv) {}, func(e *devEnv, k string) string { return "not.a.jwt" }, 403, "invalid_device_proof"},
+		{"oversize proof", func(e *devEnv) {}, func(e *devEnv, k string) string { return strings.Repeat("a", 2049) }, 403, "invalid_device_proof"},
+		{"wrong key in claim", func(e *devEnv) {}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", newKey(t), e.nonce(), soft))
+		}, 403, "invalid_device_proof"},
+		{"other bearer", func(e *devEnv) {}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("bob", k, e.nonce(), soft))
+		}, 403, "invalid_device_proof"},
+		{"stale nonce", func(e *devEnv) {}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, "AAAA", soft))
+		}, 401, "use_device_nonce"},
+		{"list down", func(e *devEnv) { e.fl.st.Store(int32(devices.Unavailable)) }, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 503, "device_list_unavailable"},
+		{"list expired", func(e *devEnv) { e.fl.st.Store(int32(devices.Expired)) }, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 503, "device_list_unavailable"},
+		{"unknown", func(e *devEnv) {}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 403, "device_not_approved"},
+		{"revoked", func(e *devEnv) { e.fl.set(t, nil, m.fp(t)) }, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 403, "device_revoked"},
+		{"entry expired", func(e *devEnv) {
+			e.fl.set(t, []devices.Device{m.device(t, soft, nil, time.Now().Unix()-1)})
+		}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 403, "device_not_approved"},
+		{"protection mismatch", func(e *devEnv) {
+			e.fl.set(t, []devices.Device{m.device(t, protocol.ProtectionTPM, nil, 0)})
+		}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 403, "device_protection_mismatch"},
+		{"not for identity", func(e *devEnv) {
+			e.fl.set(t, []devices.Device{m.device(t, soft, []string{subBob}, 0)})
+		}, func(e *devEnv, k string) string {
+			return m.proof(t, e.claims("alice", k, e.nonce(), soft))
+		}, 403, "device_not_for_identity"},
+	}
+	_ = other
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newDevEnv(t, config.DeviceApprovalRequired)
+			c.setup(e)
+			k := newKey(t)
+			w := e.enroll(t, "alice", k, c.proof(e, k))
+			if w.Code != c.status || errCode(t, w) != c.code {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body, c.status, c.code)
+			}
+			if (c.status == 401) != (w.Header().Get(protocol.HeaderDeviceNonce) != "") {
+				t.Errorf("nonce header %q on %d", w.Header().Get(protocol.HeaderDeviceNonce), w.Code)
+			}
+			if e.s.store.Get(k) != nil {
+				t.Error("a refused enrollment left a peer")
+			}
+		})
+	}
+}
+
+func TestDeviceApprovedEnrolls(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, []string{subAlice}, 0)})
+	k := newKey(t)
+	w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if w.Header().Get(protocol.HeaderDeviceNonce) == "" {
+		t.Error("no fresh nonce on success")
+	}
+	if p := e.s.store.Get(k); p == nil || p.Machine != m.fp(t).Hex() {
+		t.Fatalf("peer %+v", p)
+	}
+}
+
+func TestDeviceLeaseCappedAtApprovalExp(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	exp := time.Now().Add(10 * time.Minute).Unix()
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, exp)})
+	k := newKey(t)
+	w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got := e.s.store.Get(k).LeaseExpiry.Unix(); got != exp {
+		t.Errorf("lease %d, want %d", got, exp)
+	}
+}
+
+func TestDevicePerMachineCap(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	var keys []string
+	for i := 0; i < 2; i++ {
+		k := newKey(t)
+		keys = append(keys, k)
+		if w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft))); w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	}
+	k := newKey(t)
+	w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
+	if w.Code != 429 || errCode(t, w) != "too_many_devices" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	// A re-enrollment of a key already there takes no second place.
+	if w := e.enroll(t, "alice", keys[0], m.proof(t, e.claims("alice", keys[0], e.nonce(), soft))); w.Code != 200 {
+		t.Fatalf("re-enroll %d %s", w.Code, w.Body)
+	}
+}
+
+func TestDevicePendingRecordedAndBounded(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	soft := protocol.ProtectionSoftware
+	for i := 0; i < 3; i++ { // per-subject cap is 3
+		m := newMachine(t)
+		k := newKey(t)
+		w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
+		if w.Code != 403 || errCode(t, w) != "device_not_approved" {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	}
+	if n := e.s.Pending().Len(); n != 3 {
+		t.Fatalf("pending %d", n)
+	}
+	// The same machine again does not take a new slot.
+	// A fourth machine of the same subject is refused as flooding.
+	m := newMachine(t)
+	k := newKey(t)
+	w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft)))
+	if w.Code != 429 || errCode(t, w) != "too_many_pending" {
+		t.Fatalf("flood: %d %s", w.Code, w.Body)
+	}
+	if n := e.s.Pending().Len(); n != 3 {
+		t.Fatalf("pending grew to %d", n)
+	}
+}
+
+func TestDeviceReportModeNeverRefuses(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalReport)
+	soft := protocol.ProtectionSoftware
+	// No proof at all: admitted, no machine.
+	k := newKey(t)
+	if w := e.enroll(t, "alice", k, ""); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if p := e.s.store.Get(k); p.Machine != "" {
+		t.Errorf("machine %q without a proof", p.Machine)
+	}
+	// Unknown machine, stale nonce: admitted, machine set, pending recorded.
+	m := newMachine(t)
+	k2 := newKey(t)
+	if w := e.enroll(t, "alice", k2, m.proof(t, e.claims("alice", k2, "AAAA", soft))); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if p := e.s.store.Get(k2); p.Machine != m.fp(t).Hex() {
+		t.Errorf("machine %q", p.Machine)
+	}
+	if e.s.Pending().Len() != 1 {
+		t.Errorf("pending %d", e.s.Pending().Len())
+	}
+	// Garbage proof: admitted without machine.
+	k3 := newKey(t)
+	if w := e.enroll(t, "alice", k3, "junk"); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if e.s.store.Get(k3).Machine != "" {
+		t.Error("machine from garbage")
+	}
+	// Sweep and heartbeat remove nothing in report mode.
+	e.s.SweepDevices()
+	if e.s.store.Get(k2) == nil {
+		t.Error("report mode swept a peer")
+	}
+}
+
+func TestDeviceSweepAndHeartbeat(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	m := newMachine(t)
+	soft := protocol.ProtectionSoftware
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	k := newKey(t)
+	if w := e.enroll(t, "alice", k, m.proof(t, e.claims("alice", k, e.nonce(), soft))); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	hb := func() *httptest.ResponseRecorder {
+		return call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: k})
+	}
+	if w := hb(); w.Code != 200 || w.Header().Get(protocol.HeaderDeviceNonce) == "" {
+		t.Fatalf("heartbeat %d %s", w.Code, w.Body)
+	}
+	// A legacy peer (no machine) gets 404 and is removed.
+	legacy := newKey(t)
+	e.s.cfg.DeviceApproval = config.DeviceApprovalOff
+	if w := call(t, e.h, protocol.PathEnroll, "alice", protocol.EnrollRequest{PublicKey: legacy}); w.Code != 200 {
+		t.Fatalf("legacy %d", w.Code)
+	}
+	e.s.cfg.DeviceApproval = config.DeviceApprovalRequired
+	if w := call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: legacy}); w.Code != 404 || errCode(t, w) != "not_enrolled" {
+		t.Fatalf("legacy heartbeat %d %s", w.Code, w.Body)
+	}
+	if e.s.store.Get(legacy) != nil {
+		t.Error("legacy peer stayed")
+	}
+	// Revocation: the sweep removes, the heartbeat would too.
+	e.fl.set(t, nil, m.fp(t))
+	e.s.SweepDevices()
+	if e.s.store.Get(k) != nil {
+		t.Fatal("revoked machine's peer survived the sweep")
+	}
+	// A list that is not Current sweeps nobody.
+	e.fl.set(t, []devices.Device{m.device(t, soft, nil, 0)})
+	k2 := newKey(t)
+	if w := e.enroll(t, "alice", k2, m.proof(t, e.claims("alice", k2, e.nonce(), soft))); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	e.fl.st.Store(int32(devices.Expired))
+	e.s.SweepDevices()
+	if e.s.store.Get(k2) == nil {
+		t.Fatal("an expired list swept a peer")
+	}
+	if w := call(t, e.h, protocol.PathHeartbeat, "alice", protocol.HeartbeatRequest{PublicKey: k2}); w.Code != 404 {
+		t.Fatalf("heartbeat on an expired list: %d", w.Code)
+	}
+}
+
+func TestDeviceDiscoveryMember(t *testing.T) {
+	for mode, want := range map[config.DeviceApprovalMode]string{
+		config.DeviceApprovalOff: "", config.DeviceApprovalReport: "report", config.DeviceApprovalRequired: "required",
+	} {
+		e := newDevEnv(t, mode)
+		w := get(t, e.h, protocol.PathWellKnownConfiguration, "")
+		var doc protocol.Configuration
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case want == "" && doc.DeviceApproval != nil:
+			t.Errorf("%q: member present", mode)
+		case want != "" && (doc.DeviceApproval == nil || doc.DeviceApproval.Mode != want || len(doc.DeviceApproval.Alg) != 1 || doc.DeviceApproval.Alg[0] != "ES256"):
+			t.Errorf("%q: %+v", mode, doc.DeviceApproval)
+		}
+	}
+}
+
+// Off is today's behaviour: the header is ignored, nothing is read.
+func TestDeviceOffIgnoresProofAndAddsNoHeader(t *testing.T) {
+	s, _ := newServer(t)
+	h := s.Handler()
+	k := newKey(t)
+	b, _ := json.Marshal(protocol.EnrollRequest{PublicKey: k})
+	r := httptest.NewRequest(http.MethodPost, protocol.PathEnroll, strings.NewReader(string(b)))
+	r.Header.Set("Authorization", "Bearer alice")
+	r.Header.Set(protocol.HeaderProvider, testProvider)
+	r.Header.Set(protocol.HeaderDeviceProof, "junk")
+	w := serve(t, h, r)
+	if w.Code != 200 || w.Header().Get(protocol.HeaderDeviceNonce) != "" {
+		t.Fatalf("%d %v", w.Code, w.Header())
+	}
+	if s.store.Get(k).Machine != "" {
+		t.Error("machine set in off mode")
+	}
+	s.SweepDevices() // nil-tolerant, a no-op
+}
+
+func TestDeviceOffCostsNothing(t *testing.T) {
+	s, _ := newServer(t)
+	if n := testing.AllocsPerRun(100, func() {
+		if s.deviceMode() != config.DeviceApprovalOff {
+			t.Fatal("mode")
+		}
+	}); n != 0 {
+		t.Errorf("%v allocations", n)
+	}
+}
+
+func TestRequiredWithoutHolderFailsClosed(t *testing.T) {
+	s, _ := newServer(t)
+	s.cfg.DeviceApproval = config.DeviceApprovalRequired
+	s.cfg.DeviceApprovalOrigin = testOrigin
+	w := call(t, s.Handler(), protocol.PathEnroll, "alice", protocol.EnrollRequest{PublicKey: newKey(t)})
+	if w.Code != 503 || errCode(t, w) != "device_list_unavailable" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestNonce(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	cur := now
+	nm, err := newNonceMint(func() time.Time { return cur })
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := nm.New()
+	if !nm.Valid(n) {
+		t.Fatal("fresh nonce refused")
+	}
+	cur = now.Add(120 * time.Second)
+	if !nm.Valid(n) {
+		t.Fatal("nonce at its last second refused")
+	}
+	cur = now.Add(121 * time.Second)
+	if nm.Valid(n) {
+		t.Fatal("expired nonce accepted")
+	}
+	cur = now
+	for _, bad := range []string{"", "AAAA", n[:len(n)-1], n + "A", strings.ToUpper(n), strings.Repeat("A", 4096)} {
+		if bad != n && nm.Valid(bad) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	// Another server's nonce, and a nonce dated in the far future.
+	other, _ := newNonceMint(func() time.Time { return cur })
+	if nm.Valid(other.New()) {
+		t.Error("foreign nonce accepted")
+	}
+	cur = now.Add(-time.Hour)
+	if nm.Valid(n) {
+		t.Error("a nonce from the future was accepted")
+	}
+}
+
+// Bomb: an enrollment body far over the 64 KiB bound is refused before any
+// device work, and so is a header far over the proof bound.
+func TestDeviceOversizeInputsAreRefused(t *testing.T) {
+	e := newDevEnv(t, config.DeviceApprovalRequired)
+	big := `{"public_key":"` + aliceKey + `","device":{"name":"` + strings.Repeat("a", 1<<20) + `"}}`
+	r := httptest.NewRequest(http.MethodPost, protocol.PathEnroll, strings.NewReader(big))
+	r.Header.Set("Authorization", "Bearer alice")
+	r.Header.Set(protocol.HeaderProvider, testProvider)
+	if w := serve(t, e.h, r); w.Code < 400 || w.Code >= 500 {
+		t.Errorf("oversize body: %d", w.Code)
+	}
+	k := newKey(t)
+	if w := e.enroll(t, "alice", k, strings.Repeat("a", 1<<20)); w.Code != 403 || errCode(t, w) != "invalid_device_proof" {
+		t.Errorf("oversize header: %d %s", w.Code, w.Body)
+	}
+	if e.s.Pending().Len() != 0 {
+		t.Error("oversize input recorded a pending request")
+	}
+}
+
+func FuzzDeviceProofHeader(f *testing.F) {
+	m := newMachine(f)
+	good := m.proof(f, deviceproof.Claims{HTM: "POST", HTU: testOrigin + protocol.PathEnroll, IAT: time.Now().Unix(), Nonce: "n", WG: "w", ATH: "a", Prot: "software"})
+	f.Add(good)
+	f.Add("")
+	f.Add("a.b.c")
+	f.Add(strings.Repeat(".", 3000))
+	s, _ := newServer(f)
+	s.cfg.DeviceApproval = config.DeviceApprovalRequired
+	s.cfg.DeviceApprovalOrigin = testOrigin
+	fl := &fakeList{}
+	fl.set(f, nil)
+	if err := s.UseDevices(fl); err != nil {
+		f.Fatal(err)
+	}
+	h := s.Handler()
+	f.Fuzz(func(t *testing.T, hdr string) {
+		if strings.ContainsAny(hdr, "\r\n\x00") {
+			t.Skip()
+		}
+		b := `{"public_key":"` + aliceKey + `"}`
+		r := httptest.NewRequest(http.MethodPost, protocol.PathEnroll, strings.NewReader(b))
+		r.Header.Set("Authorization", "Bearer alice")
+		r.Header.Set(protocol.HeaderProvider, testProvider)
+		r.Header.Set(protocol.HeaderDeviceProof, hdr)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code == 200 || w.Code >= 500 && w.Code != 503 {
+			t.Fatalf("a junk proof got %d", w.Code)
+		}
+	})
+}

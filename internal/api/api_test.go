@@ -43,7 +43,7 @@ var people = tokens{
 	"frank": {Subject: "sub-frank", Email: "frank@elsewhere.net", EmailVerified: true},
 }
 
-func newServer(t *testing.T) (*Server, *store.Store) {
+func newServer(t testing.TB) (*Server, *store.Store) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := &config.Config{VPNCIDR: "10.80.0.0/24", LeaseTTL: time.Hour, WGEndpoint: "vpn.example.org:51820"}

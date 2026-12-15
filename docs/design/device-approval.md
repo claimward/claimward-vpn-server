@@ -672,6 +672,21 @@ or a pending slot, and **before** allocation.
 | 429 | `too_many_devices` | `MAX_PEERS_PER_MACHINE` reached (not transient) | tunnel down, no back-off |
 | 503 | `device_list_unavailable` | list missing, invalid or expired | retry, fail over to the other server |
 
+Implementation notes (S3, no change of the wire format above):
+
+- `too_many_devices` is the one code for both caps (`MAX_DEVICES_PER_SUBJECT`
+  and `MAX_PEERS_PER_MACHINE`).
+- `Claimward-Device-Nonce` is sent on a `200` enroll or heartbeat and on the
+  `401 use_device_nonce`, when the mode is not `off`.
+- In `required` mode a heartbeat for a peer with no machine key (enrolled
+  before approval was on) is removed and answers `404 not_enrolled`; so is a
+  peer whose machine is no longer approved. The sweep on list reload runs only
+  while the list is current; otherwise the heartbeat decides.
+- The pending store is keyed by (fingerprint, subject) and holds at most
+  `DEVICE_PENDING_MAX` entries; entries older than 1 h are evicted when full.
+- In `report` mode `Peer.Machine` is set whenever a proof verified.
+- `devices.HolderConfig.OnAccept` runs after an accepted list reload (the sweep).
+
 `device_proof_required` is `403`, not `401`, on purpose: current helpers
 retry on `401` and stop on `403`; an old client must stop with a message,
 not loop. New helpers must branch on the code before the status, because

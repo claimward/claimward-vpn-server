@@ -47,6 +47,9 @@ type HolderConfig struct {
 	Refresh    time.Duration // DEVICE_LIST_REFRESH
 	Log        *slog.Logger
 	Now        func() time.Time // nil: time.Now
+	// OnAccept, when set, is called by Run after a reload that accepted a list
+	// (the sweep of design 6.6.4). Not called for the caller's own first Reload.
+	OnAccept func()
 }
 
 // Holder keeps the accepted device list of this server and re-reads it. It
@@ -265,7 +268,9 @@ func (h *Holder) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			h.Reload()
+			if accepted, _ := h.Reload(); accepted && h.cfg.OnAccept != nil {
+				h.cfg.OnAccept()
+			}
 		}
 	}
 }

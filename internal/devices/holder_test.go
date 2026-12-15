@@ -449,6 +449,33 @@ func TestHolderRunReloadsEveryPeriod(t *testing.T) {
 	<-done
 }
 
+// OnAccept is how the server sweeps peers (design 6.6.4): it runs after a list
+// was accepted, with the new list already in force, and not on a quiet reload.
+func TestHolderRunCallsOnAcceptAfterTheListIsInForce(t *testing.T) {
+	r := newRig(t, 0)
+	r.h.cfg.Refresh = 5 * time.Millisecond
+	calls := make(chan State, 100)
+	r.h.cfg.OnAccept = func() { _, st := r.h.Snapshot(); calls <- st }
+	r.put(t, payload(2, t0, 30))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.h.Run(ctx); close(done) }()
+	select {
+	case st := <-calls:
+		if st != Current {
+			t.Errorf("OnAccept ran with the list in state %v", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnAccept never ran")
+	}
+	time.Sleep(50 * time.Millisecond) // ~10 quiet reloads
+	cancel()
+	<-done
+	if n := len(calls); n != 0 {
+		t.Errorf("OnAccept ran %d more times on reloads that changed nothing", n)
+	}
+}
+
 // After a key is added, a list signed by the added key is accepted: the new set
 // replaces the old one, it is not judged "the same".
 func TestHolderListSignedByAnAddedKeyIsAccepted(t *testing.T) {

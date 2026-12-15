@@ -223,9 +223,16 @@ func run(log *slog.Logger, link *privsep.Client) error {
 		log.Info("go-authn WireGuard registry", "provider", gp.ID, "issuer", gp.OIDCIssuer, "gateway_client", gp.GatewayClientID, "interval", cfg.PeerListInterval)
 	}
 
-	// The device list (S2): loaded and refreshed, enforced by nobody yet.
-	if _, err := startDeviceList(ctx, cfg, log); err != nil {
+	// The device list (S2), loaded and refreshed; the API enforces it (S3) and
+	// sweeps the peers of a machine that left it on every accepted reload.
+	devs, err := startDeviceList(ctx, cfg, log, srv.SweepDevices)
+	if err != nil {
 		return err
+	}
+	if devs != nil {
+		if err := srv.UseDevices(devs); err != nil {
+			return err
+		}
 	}
 
 	// gRPC RouteService: streams per-tenant route pushes to clients.

@@ -33,14 +33,17 @@ var newHolder = devices.NewHolder
 // is not fatal (design 6.6.6): the holder stays unavailable, which S3 turns
 // into 503 device_list_unavailable for new enrollments, and says why in the
 // log. It enforces nothing itself.
-func startDeviceList(ctx context.Context, cfg *config.Config, log *slog.Logger) (*devices.Holder, error) {
+//
+// onAccept, when not nil, runs after every reload that accepted a list: the
+// sweep of peers whose machine left the list (design 6.6.4).
+func startDeviceList(ctx context.Context, cfg *config.Config, log *slog.Logger, onAccept func()) (*devices.Holder, error) {
 	if cfg.DeviceApproval == config.DeviceApprovalOff {
 		return nil, nil
 	}
 	h, err := newHolder(devices.HolderConfig{
 		ListPath: cfg.DeviceListFile, KeysPath: cfg.DeviceListKeysFile,
 		Audience: cfg.DeviceListAudience, MinVersion: cfg.DeviceListMinVersion,
-		Refresh: cfg.DeviceListRefresh, Log: log,
+		Refresh: cfg.DeviceListRefresh, Log: log, OnAccept: onAccept,
 	})
 	if err != nil {
 		return nil, err
