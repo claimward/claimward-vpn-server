@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/claimward/claimward-vpn-server/internal/config"
+	"github.com/claimward/claimward-vpn-server/internal/devices"
 )
 
 func TestUnveiledOffIsTheOldSet(t *testing.T) {
@@ -35,6 +39,38 @@ func TestStartDeviceListOffDoesNothing(t *testing.T) {
 	h, err := startDeviceList(context.Background(), &config.Config{DeviceApproval: config.DeviceApprovalOff}, slog.Default())
 	if h != nil || err != nil {
 		t.Errorf("approval off: holder %v err %v, want nil nil", h, err)
+	}
+}
+
+func TestStartDeviceListRefusesABadHolderConfig(t *testing.T) {
+	cfg := &config.Config{DeviceApproval: config.DeviceApprovalRequired} // no files, no audience
+	h, err := startDeviceList(context.Background(), cfg, slog.Default())
+	if h != nil || err == nil || err.Error() != "devices: HolderConfig.ListPath is required" {
+		t.Errorf("holder %v err %v, want the ListPath refusal", h, err)
+	}
+}
+
+// run stops when the holder cannot be built; it does not serve without one.
+func TestRunStopsWhenTheHolderCannotBeBuilt(t *testing.T) {
+	runEnv(t)
+	dir := t.TempDir()
+	t.Setenv("DEVICE_APPROVAL", "report")
+	t.Setenv("DEVICE_APPROVAL_ORIGIN", "https://vpn.example.org")
+	t.Setenv("DEVICE_LIST_FILE", dir+"/list")
+	t.Setenv("DEVICE_LIST_KEYS_FILE", dir+"/keys")
+	t.Setenv("DEVICE_LIST_AUDIENCE", "vpn.example.org")
+	old := newHolder
+	t.Cleanup(func() { newHolder = old })
+	want := errors.New("seam refusal")
+	newHolder = func(devices.HolderConfig) (*devices.Holder, error) { return nil, want }
+	stop := time.AfterFunc(3*time.Second, func() {
+		if p, err := os.FindProcess(os.Getpid()); err == nil {
+			_ = p.Signal(os.Interrupt)
+		}
+	})
+	defer stop.Stop()
+	if err := run(quiet, nil); !errors.Is(err, want) {
+		t.Fatalf("run err = %v, want the holder's", err)
 	}
 }
 

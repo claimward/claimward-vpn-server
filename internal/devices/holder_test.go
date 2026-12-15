@@ -392,6 +392,32 @@ func TestHolderNoKeysNoList(t *testing.T) {
 	}
 }
 
+// A quiet run says nothing it need not: the keys are announced once, a clean
+// start is not "readable again", and keys that arrive with no list held drop
+// nothing.
+func TestHolderQuietWhenNothingChanges(t *testing.T) {
+	r := newRig(t, 0)
+	r.put(t, payload(2, t0, 30))
+	r.disk.listErr = nil
+	// The first keys are read with a list on disk but none held yet.
+	if _, dropped := r.h.Reload(); dropped {
+		t.Error("the first keys, with no list held, reported a drop")
+	}
+	for range 3 {
+		r.h.Reload()
+	}
+	out := r.log.String()
+	if n := strings.Count(out, "device list keys changed"); n != 1 {
+		t.Errorf("keys announced %d times over 4 reloads of the same keys file, want once:\n%s", n, out)
+	}
+	if strings.Contains(out, "no longer verified") {
+		t.Errorf("a drop was logged with nothing held:\n%s", out)
+	}
+	if strings.Contains(out, "readable again") {
+		t.Errorf("a recovery was logged though nothing had failed:\n%s", out)
+	}
+}
+
 func TestHolderLogsEachProblemOnce(t *testing.T) {
 	r := newRig(t, 0)
 	r.disk.listErr = errors.New("boom")

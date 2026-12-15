@@ -19,6 +19,9 @@ func unveiled(cfg *config.Config) []string {
 	return files
 }
 
+// newHolder is a seam for tests.
+var newHolder = devices.NewHolder
+
 // startDeviceList loads the device list before the server listens, then keeps
 // it fresh. It returns nil when approval is off. A list that cannot be loaded
 // is not fatal (design 6.6.6): the holder stays unavailable, which S3 turns
@@ -28,7 +31,7 @@ func startDeviceList(ctx context.Context, cfg *config.Config, log *slog.Logger) 
 	if cfg.DeviceApproval == config.DeviceApprovalOff {
 		return nil, nil
 	}
-	h, err := devices.NewHolder(devices.HolderConfig{
+	h, err := newHolder(devices.HolderConfig{
 		ListPath: cfg.DeviceListFile, KeysPath: cfg.DeviceListKeysFile,
 		Audience: cfg.DeviceListAudience, MinVersion: cfg.DeviceListMinVersion,
 		Refresh: cfg.DeviceListRefresh, Log: log,
