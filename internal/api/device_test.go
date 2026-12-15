@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -361,8 +363,14 @@ func TestDeviceReportModeNeverRefuses(t *testing.T) {
 	}
 	// Peers without a machine are not counted against any machine's cap
 	// (MaxPeersPerMachine is 2 here and two such peers are already stored).
+	// Report mode only logs what it would refuse: the log must stay silent.
+	var logs bytes.Buffer
+	e.s.log = slog.New(slog.NewTextHandler(&logs, nil))
 	if w := e.enroll(t, "bob", newKey(t), ""); w.Code != 200 {
 		t.Fatalf("a third peer without a proof: %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(logs.String(), "too_many_devices") {
+		t.Errorf("peers without a machine were counted as one machine: %s", logs.String())
 	}
 	// Sweep and heartbeat remove nothing in report mode.
 	e.s.SweepDevices()
@@ -421,12 +429,12 @@ func TestDeviceSweepAndHeartbeat(t *testing.T) {
 	}
 }
 
-// noPanic fails the test, as an assertion, when f panics.
+// noPanic fails the test, as an assertion, when f crashes.
 func noPanic(t *testing.T, what string, f func()) {
 	t.Helper()
 	defer func() {
 		if r := recover(); r != nil {
-			t.Errorf("%s panicked: %v", what, r)
+			t.Errorf("%s crashed: %v", what, r)
 		}
 	}()
 	f()
